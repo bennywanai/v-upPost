@@ -1,9 +1,10 @@
 import { mediaBlob } from './media.js';
+import { timeout } from './http.js';
 
 /** Telegram Bot API. Credentials: { bot_token, chat_id }. */
 export function telegramDriver({ fetch: fetchImpl = fetch, apiBase = 'https://api.telegram.org' } = {}) {
   async function call(token, method, form) {
-    const res = await fetchImpl(`${apiBase}/bot${token}/${method}`, { method: 'POST', body: form });
+    const res = await fetchImpl(`${apiBase}/bot${token}/${method}`, { method: 'POST', body: form, signal: timeout(30 * 60_000) });
     const json = await res.json().catch(() => ({}));
     if (!json.ok) throw new Error(`telegram ${method}: ${json.description ?? `HTTP ${res.status}`}`);
     return json.result;

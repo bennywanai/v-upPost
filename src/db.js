@@ -83,6 +83,12 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 `;
 
 export const now = () => new Date().toISOString();
+
+/** Additive migrations for databases created by earlier versions. */
+function migrate(db) {
+  const has = (table, col) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
+  if (!has('posts', 'media_purged_at')) db.exec('ALTER TABLE posts ADD COLUMN media_purged_at TEXT');
+}
 export const hashKey = (key) => crypto.createHash('sha256').update(key).digest('hex');
 
 export function openDb(file) {
@@ -90,6 +96,7 @@ export function openDb(file) {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
+  migrate(db);
   return db;
 }
 
@@ -167,6 +174,9 @@ export function createRepo(db, { box = null } = {}) {
         (r) => ({ ...r, credentials: openCreds(r.credentials) }),
       );
     },
+    allSocialAccounts() {
+      return all('SELECT * FROM social_accounts ORDER BY id').map((r) => ({ ...r, credentials: openCreds(r.credentials) }));
+    },
     deleteSocialAccount: (profileId, platform) =>
       run('DELETE FROM social_accounts WHERE profile_id = ? AND platform = ?', profileId, platform),
 
@@ -217,15 +227,26 @@ export function createRepo(db, { box = null } = {}) {
       return r.changes === 1;
     },
     setPostStatus: (id, status) => run('UPDATE posts SET status = ?, updated_at = ? WHERE id = ?', status, now(), id),
-    duePosts: (at) =>
+    duePosts: (at, limit = 20) =>
       all(
         `SELECT id, status FROM posts
          WHERE (status = 'queued') OR (status = 'scheduled' AND scheduled_at <= ?)
-         ORDER BY COALESCE(scheduled_at, created_at) LIMIT 20`,
-        at,
+         ORDER BY COALESCE(scheduled_at, created_at) LIMIT ?`,
+        at, limit,
       ),
     /** Posts left in 'processing' by a crashed process go back to the queue on startup. */
     requeueStale: () => run("UPDATE posts SET status = 'queued' WHERE status = 'processing'"),
+    /** Finished posts whose uploaded files are past retention and not yet deleted. */
+    mediaToPurge({ doneBefore, failedBefore, limit = 100 }) {
+      return all(
+        `SELECT * FROM posts WHERE media_purged_at IS NULL AND media LIKE '%"path":%' AND (
+           (status IN ('completed', 'cancelled') AND updated_at < ?) OR
+           (status IN ('failed', 'partial') AND updated_at < ?))
+         ORDER BY updated_at LIMIT ?`,
+        doneBefore, failedBefore, limit,
+      ).map(parsePost);
+    },
+    markMediaPurged: (id) => run('UPDATE posts SET media_purged_at = ? WHERE id = ?', now(), id),
 
     saveOauthState({ state, platform, connectToken, codeVerifier, ttlSeconds = 600 }) {
       run('DELETE FROM oauth_states WHERE expires_at < ?', now());
@@ -285,18 +306,20 @@ export function createRepo(db, { box = null } = {}) {
      * Published (post, platform) pairs whose stats are older than staleBefore,
      * for posts created after since. Oldest snapshot first.
      */
-    metricsDue({ since, staleBefore, limit = 50 }) {
+    metricsDue({ since, staleBefore, platforms, limit = 50 }) {
+      if (platforms && !platforms.length) return [];
+      const only = platforms ? `AND r.platform IN (${platforms.map(() => '?').join(',')})` : '';
       return all(
         `SELECT r.post_id, r.platform, MAX(m.fetched_at) AS last_fetched
          FROM post_results r
          JOIN posts p ON p.id = r.post_id
          LEFT JOIN post_metrics m ON m.post_id = r.post_id AND m.platform = r.platform
-         WHERE r.status = 'success' AND r.platform_post_id IS NOT NULL AND p.created_at >= ?
+         WHERE r.status = 'success' AND r.platform_post_id IS NOT NULL AND p.created_at >= ? ${only}
          GROUP BY r.post_id, r.platform
          HAVING last_fetched IS NULL OR last_fetched < ?
          ORDER BY last_fetched IS NOT NULL, last_fetched
          LIMIT ?`,
-        since, staleBefore, limit,
+        since, ...(platforms ?? []), staleBefore, limit,
       );
     },
     /** Posts of an account (optionally one profile/platform) with each platform's latest stats. */

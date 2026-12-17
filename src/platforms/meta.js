@@ -1,5 +1,5 @@
 import { mediaBlob } from './media.js';
-import { form, requestJson, truthy, poll, defaultSleep, num } from './http.js';
+import { form, requestJson, truthy, poll, defaultSleep, num, UPLOAD_TIMEOUT_MS } from './http.js';
 
 const DAY = 86_400_000;
 
@@ -38,7 +38,9 @@ function containerPlatform({
   async function fresh(credentials, saveCredentials) {
     const msLeft = credentials.expires_at - Date.now();
     const age = Date.now() - (credentials.obtained_at ?? 0);
-    if (msLeft > 7 * DAY || age < DAY) {
+    // Refresh as soon as allowed (token at least a day old) once under 30 days remain,
+    // so an account that is used rarely does not drift into expiry.
+    if (msLeft > 30 * DAY || age < DAY) {
       if (msLeft <= 0) throw new Error(`${name} token expired; reconnect the account`);
       return credentials.access_token;
     }
@@ -107,6 +109,15 @@ function containerPlatform({
 
     ...engagement({ get, post, graph, fresh, publishContainers }),
 
+    /** Called periodically by the worker for every connected account. */
+    async keepAlive({ credentials, saveCredentials }) {
+      await fresh(credentials, saveCredentials);
+    },
+    connectionStatus: (credentials) => ({
+      expires_at: credentials.expires_at ? new Date(credentials.expires_at).toISOString() : null,
+      needs_reconnect: !!credentials.expires_at && credentials.expires_at <= Date.now(),
+    }),
+
     async publish({ post: p, caption, media, options, credentials, saveCredentials, mediaUrl }) {
       const token = await fresh(credentials, saveCredentials);
       return publishContainers(credentials.user_id, token, buildContainers({ post: p, caption, media, options, mediaUrl }));
@@ -121,7 +132,7 @@ function containerPlatform({
       const { id } = await create(c);
       childIds.push(id);
     }
-    for (const id of childIds) await waitReady(id, token);
+    await Promise.all(childIds.map((id) => waitReady(id, token)));
     const container = await create(childIds.length ? { ...main, children: childIds.join(',') } : main);
     await waitReady(container.id, token);
 
@@ -314,7 +325,9 @@ export function facebookDriver({ appId, appSecret, graphVersion = 'v23.0', fetch
   const graph = `https://graph.facebook.com/${graphVersion}`;
   const videoGraph = `https://graph-video.facebook.com/${graphVersion}`;
   const get = async (url, label) => (await requestJson(fetchImpl, url, {}, label)).data;
-  const postForm = async (url, fd, label) => (await requestJson(fetchImpl, url, { method: 'POST', body: fd }, label)).data;
+  // Multipart uploads (photos, videos) get the long upload deadline.
+  const postForm = async (url, fd, label) =>
+    (await requestJson(fetchImpl, url, { method: 'POST', body: fd, timeoutMs: UPLOAD_TIMEOUT_MS }, label)).data;
 
   function pageFor(credentials, options) {
     const page = options.page_id ? credentials.pages.find((p) => p.id === String(options.page_id)) : credentials.pages[0];

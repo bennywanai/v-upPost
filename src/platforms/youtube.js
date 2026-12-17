@@ -1,5 +1,5 @@
 import { mediaBlob } from './media.js';
-import { form, requestJson, truthy, num } from './http.js';
+import { form, requestJson, truthy, num, UPLOAD_TIMEOUT_MS } from './http.js';
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -191,7 +191,7 @@ export function youtubeDriver({ clientId, clientSecret, clientAuth = 'body', fet
       const { data: video } = await requestJson(
         fetchImpl,
         location,
-        { method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': mime }, body: blob },
+        { method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': mime }, body: blob, timeoutMs: UPLOAD_TIMEOUT_MS },
         'youtube upload',
       );
       return { platformPostId: video.id, url: `https://www.youtube.com/watch?v=${video.id}` };

@@ -120,7 +120,7 @@ test('upload_photos: multipart files + URLs, async mode, worker publishes', asyn
   form.append('platform[]', 'telegram');
   form.append('title', 'carousel');
   form.append('async_upload', 'true');
-  form.append('photos[]', new Blob([Buffer.from('fakepng')], { type: 'image/png' }), 'a.png');
+  form.append('photos[]', new Blob([Buffer.from('fakejpg')], { type: 'image/jpeg' }), 'a.jpg');
   form.append('photos[]', 'https://cdn.example/b.jpg');
   form.append('instagram_location_id', '123');
 

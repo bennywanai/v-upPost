@@ -1,4 +1,5 @@
 import { mediaBlob } from './media.js';
+import { timeout } from './http.js';
 
 /** Bluesky via AT Protocol XRPC. Credentials: { identifier, app_password, service? }. */
 export function blueskyDriver({ fetch: fetchImpl = fetch } = {}) {
@@ -13,7 +14,7 @@ export function blueskyDriver({ fetch: fetchImpl = fetch } = {}) {
       headers['content-type'] = blob.type || 'application/octet-stream';
       body = blob;
     }
-    const res = await fetchImpl(`${service}/xrpc/${method}`, { method: 'POST', headers, body });
+    const res = await fetchImpl(`${service}/xrpc/${method}`, { method: 'POST', headers, body, signal: timeout(10 * 60_000) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(`bluesky ${method}: ${data.message ?? data.error ?? `HTTP ${res.status}`}`);
     return data;

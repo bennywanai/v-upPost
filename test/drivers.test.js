@@ -9,7 +9,7 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 test('telegram: text, single photo and media group map to the right Bot API calls', async () => {
   const calls = [];
   const fetch = async (url, init) => {
-    if (!init) return new Response(new Blob(['img'], { type: 'image/jpeg' }));
+    if (!init?.method) return new Response(new Blob(['img'], { type: 'image/jpeg' }));
     calls.push({ method: url.split('/').pop(), body: init.body });
     const msg = { message_id: 7, chat: { username: 'chan' } };
     return json({ ok: true, result: url.endsWith('sendMediaGroup') ? [msg, msg] : msg });
@@ -45,7 +45,7 @@ test('telegram: API errors surface as failures', async () => {
 test('bluesky: logs in, uploads images, creates a post record', async () => {
   const calls = [];
   const fetch = async (url, init) => {
-    if (!init) return new Response(new Blob(['img'], { type: 'image/png' }));
+    if (!init?.method) return new Response(new Blob(['img'], { type: 'image/png' }));
     const method = url.split('/xrpc/')[1];
     calls.push({ method, init });
     if (method === 'com.atproto.server.createSession') return json({ accessJwt: 'jwt', did: 'did:plc:1', handle: 'me.bsky.social' });

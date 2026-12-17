@@ -17,6 +17,7 @@ import { createSecretBox } from './secretBox.js';
 import { HttpError } from './errors.js';
 import { createOauthFlow } from './oauthFlow.js';
 import { createEngagement } from './engagement.js';
+import { assertPublicUrl } from './netGuard.js';
 
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -32,6 +33,22 @@ const isHttpUrl = (s) => {
   } catch {
     return false;
   }
+};
+/** A single scalar input value as a string (or null); arrays and objects are a 400. */
+const str = (v, name) => {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'object') throw new HttpError(400, `"${name}" must be a single value`);
+  return String(v);
+};
+/** ISO-8601 date-time that states its time zone, so the server's own zone never matters. */
+const ZONED_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i;
+const zonedDate = (v, name) => {
+  const s = str(v, name);
+  const d = new Date(s);
+  if (!ZONED_ISO.test(s) || Number.isNaN(d.getTime())) {
+    throw new HttpError(400, `${name} must be an ISO-8601 date-time with a time zone, e.g. 2026-12-20T09:00:00+08:00 or ...Z`);
+  }
+  return d;
 };
 const asList = (v) =>
   (v == null ? [] : Array.isArray(v) ? v : String(v).split(','))
@@ -75,8 +92,22 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
     publisher,
     engagement,
     intervalMs: config.workerIntervalMs,
+    concurrency: config.workerConcurrency,
     metricsRefreshMinutes: config.metricsRefreshMinutes,
     metricsMaxAgeDays: config.metricsMaxAgeDays,
+    purgeMedia: (post) => storage.remove(post.media),
+    metricsPlatforms: PLATFORM_NAMES.filter((p) => drivers.available(p).some((d) => typeof d.metrics === 'function')),
+    refreshTokens: async () => {
+      for (const s of repo.allSocialAccounts()) {
+        const driver = drivers.get(s.platform, s.driver);
+        if (!driver?.keepAlive) continue;
+        await driver
+          .keepAlive({ credentials: s.credentials, saveCredentials: async (c) => repo.updateCredentials(s.id, c) })
+          .catch((err) => app.log.warn({ platform: s.platform, err: err.message }, 'token refresh failed'));
+      }
+    },
+    mediaRetentionHours: config.mediaRetentionHours,
+    mediaRetentionDays: config.mediaRetentionDays,
   });
 
   const app = Fastify({ logger, bodyLimit: 1024 * 1024 });
@@ -174,7 +205,7 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
     const { fields, files } = await readInput(req);
     try {
       const account = req.account;
-      const profile = requireProfile(account, fields.user);
+      const profile = requireProfile(account, str(fields.user, 'user'));
       const platforms = [...new Set(asList(fields.platform))];
       if (!platforms.length) throw new HttpError(400, '"platform[]" is required');
 
@@ -187,11 +218,17 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
       const post = {
         type,
-        title: fields.title ?? null,
-        description: fields.description ?? (type === 'text' ? fields.text : null) ?? null,
+        title: str(fields.title, 'title'),
+        description: str(fields.description, 'description') ?? (type === 'text' ? str(fields.text, 'text') : null),
         media: collectMedia(type, fields, files),
         platforms,
       };
+      // Files sent in fields this endpoint does not use would otherwise never be deleted.
+      const used = new Set(post.media.map((m) => m.path).filter(Boolean));
+      storage.remove(files.filter((f) => !used.has(f.path)));
+      if (!config.allowPrivateUrls) {
+        for (const m of post.media) if (m.url) await assertPublicUrl(m.url, m.kind === 'video' ? 'video' : 'photos');
+      }
       const errors = validatePost(post);
       const connected = new Set(repo.socialAccounts(profile.id).map((s) => s.platform));
       for (const p of platforms) {
@@ -208,11 +245,11 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
       let scheduledAt = null;
       if (fields.scheduled_date) {
-        const d = new Date(fields.scheduled_date);
-        if (Number.isNaN(d.getTime())) throw new HttpError(400, 'scheduled_date must be an ISO-8601 date');
+        const d = zonedDate(fields.scheduled_date, 'scheduled_date');
         if (d.getTime() <= Date.now()) throw new HttpError(400, 'scheduled_date must be in the future');
         scheduledAt = d.toISOString();
       }
+      if (options.youtube?.publish_at) options.youtube.publish_at = zonedDate(options.youtube.publish_at, 'youtube_publish_at').toISOString();
       const isAsync = truthy(fields.async_upload);
       const status = scheduledAt ? 'scheduled' : isAsync ? 'queued' : 'processing';
 
@@ -273,6 +310,12 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
   // ---------- authenticated API ----------
   app.register(async (api) => {
     api.addHook('preHandler', auth);
+    // None of our query parameters take several values; "?status=a&status=b" is a client error.
+    api.addHook('preHandler', async (req) => {
+      for (const [k, v] of Object.entries(req.query ?? {})) {
+        if (Array.isArray(v)) throw new HttpError(400, `query parameter "${k}" must be given once`);
+      }
+    });
 
     api.get('/api/uploadposts/me', async (req) => {
       const a = req.account;
@@ -290,9 +333,10 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
     });
 
     api.post('/api/uploadposts/webhook', async (req) => {
-      const url = req.body?.url;
+      const url = str(req.body?.url, 'url');
       if (!isHttpUrl(url)) throw new HttpError(400, '"url" must be an http(s) URL');
       const secret = 'whsec_' + crypto.randomBytes(24).toString('base64url');
+      if (!config.allowPrivateUrls) await assertPublicUrl(url, 'url');
       repo.setWebhook(req.account.id, url, secret);
       return { success: true, url, secret };
     });
@@ -303,7 +347,7 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
     // Profiles ("users" in the Upload-Post API)
     api.post('/api/uploadposts/users', async (req, reply) => {
-      const username = req.body?.username;
+      const username = str(req.body?.username, 'username');
       if (!USERNAME_RE.test(username ?? '')) throw new HttpError(400, 'username must match ' + USERNAME_RE);
       const plan = PLANS[req.account.plan] ?? PLANS.free;
       if (repo.countProfiles(req.account.id) >= plan.profiles) {
@@ -317,7 +361,15 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
       username: p.username,
       created_at: p.created_at,
       social_accounts: Object.fromEntries(
-        repo.socialAccounts(p.id).map((s) => [s.platform, { handle: s.handle, driver: s.driver, connected_at: s.created_at }]),
+        repo.socialAccounts(p.id).map((s) => [
+          s.platform,
+          {
+            handle: s.handle,
+            driver: s.driver,
+            connected_at: s.created_at,
+            ...(drivers.get(s.platform, s.driver)?.connectionStatus?.(s.credentials) ?? {}),
+          },
+        ]),
       ),
     });
     api.get('/api/uploadposts/users', async (req) => ({
@@ -342,7 +394,8 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
     });
 
     api.post('/api/uploadposts/users/generate-jwt', async (req) => {
-      const { username, redirect_url: redirectUrl } = req.body ?? {};
+      const username = str(req.body?.username, 'username');
+      const redirectUrl = str(req.body?.redirect_url, 'redirect_url');
       const p = requireProfile(req.account, username);
       if (redirectUrl && !isHttpUrl(redirectUrl)) throw new HttpError(400, 'redirect_url must be an http(s) URL');
       const platforms = asList(req.body?.platforms);
@@ -396,6 +449,7 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
         throw new HttpError(409, `cannot cancel a post in status "${repo.postById(post.id).status}"`);
       }
       storage.remove(post.media);
+      repo.markMediaPurged(post.id);
       return { success: true };
     });
 
@@ -470,8 +524,9 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
     api.post('/api/uploadposts/comments/:request_id/reply', async (req) => {
       const post = ownPost(req, req.params.request_id);
-      const { comment_id: commentId, text } = req.body ?? {};
-      const platform = requirePlatform(req.body?.platform);
+      const commentId = str(req.body?.comment_id, 'comment_id');
+      const text = str(req.body?.text, 'text');
+      const platform = requirePlatform(str(req.body?.platform, 'platform'));
       if (!commentId) throw new HttpError(400, '"comment_id" is required');
       if (!text || !String(text).trim()) throw new HttpError(400, '"text" is required');
       if ([...String(text)].length > 2200) throw new HttpError(400, '"text" is too long (max 2200 characters)');
@@ -484,6 +539,7 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
       if (!post) throw new HttpError(404, 'not found');
       const from = post.status;
       if (!['failed', 'partial'].includes(from)) throw new HttpError(409, `cannot retry a post in status "${from}"`);
+      if (post.media_purged_at && post.media.some((m) => m.path)) throw new HttpError(409, 'the uploaded media of this post has been deleted (past retention); create a new post');
       for (const r of repo.results(post.id)) if (r.status === 'failed') repo.setResult(post.id, r.platform, { status: 'pending' });
       if (!repo.transitionPost(post.id, from, 'queued')) throw new HttpError(409, 'post changed, try again');
       worker.tick().catch(() => {});
@@ -579,7 +635,8 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
   app.post('/connect/:platform/disconnect', async (req, reply) => {
     try {
-      const { profile } = connectContext(req.body?.token);
+      const { profile, platforms } = connectContext(req.body?.token);
+      if (!platforms.includes(req.params.platform)) throw new HttpError(400, 'platform not allowed by this link');
       repo.deleteSocialAccount(profile.id, req.params.platform);
       return reply.redirect(`/connect?token=${encodeURIComponent(req.body.token)}`, 303);
     } catch (err) {

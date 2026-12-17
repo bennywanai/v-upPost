@@ -1,5 +1,5 @@
 import { mediaBlob } from './media.js';
-import { form, requestJson, truthy, poll, defaultSleep, num } from './http.js';
+import { form, requestJson, truthy, poll, defaultSleep, num, timeout, UPLOAD_TIMEOUT_MS } from './http.js';
 
 const AUTH_URL = 'https://www.tiktok.com/v2/auth/authorize/';
 const API = 'https://open.tiktokapis.com/v2';
@@ -22,13 +22,14 @@ export function tiktokDriver({
   fetch: fetchImpl = fetch,
   sleep = defaultSleep,
   pollIntervalMs = 5000,
-  pollTimeoutMs = 5 * 60_000,
+  pollTimeoutMs = 30 * 60_000,
 }) {
   async function call(path, token, body) {
     const res = await fetchImpl(`${API}${path}`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json; charset=UTF-8' },
       body: JSON.stringify(body ?? {}),
+      signal: timeout(),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || (data.error && data.error.code !== 'ok')) {
@@ -151,6 +152,7 @@ export function tiktokDriver({
               'content-range': `bytes ${start}-${end - 1}/${blob.size}`,
             },
             body: blob.slice(start, end),
+            signal: timeout(UPLOAD_TIMEOUT_MS),
           });
           if (!res.ok) throw new Error(`tiktok chunk ${i + 1}/${count}: HTTP ${res.status}`);
         }
@@ -178,8 +180,15 @@ export function tiktokDriver({
         },
         { intervalMs: pollIntervalMs, timeoutMs: pollTimeoutMs, sleep },
       );
-      // TikTok's field name really is misspelled ("publicaly").
-      const postId = final?.publicaly_available_post_id?.[0];
+      if (!final) {
+        // Not a success: it may still fail. Reported as failed with the publish_id, so
+        // nobody is told it is live; check the TikTok app before retrying (duplicate risk).
+        throw new Error(
+          `TikTok was still processing after ${Math.round(pollTimeoutMs / 60_000)} min (publish_id ${publishId}); check the TikTok app before retrying`,
+        );
+      }
+      // TikTok's field name really is misspelled ("publicaly"). Private (SELF_ONLY) posts have none.
+      const postId = final.publicaly_available_post_id?.[0];
       if (!postId) return { platformPostId: publishId, url: null };
       const kind = post.type === 'video' ? 'video' : 'photo';
       return {

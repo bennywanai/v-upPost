@@ -6,6 +6,12 @@ export const form = (obj) => {
   return p;
 };
 
+// Every outbound request has a deadline, so one stalled connection cannot hang the worker.
+export const API_TIMEOUT_MS = 60_000;
+export const UPLOAD_TIMEOUT_MS = 2 * 3_600_000;
+export const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
+export const timeout = (ms = API_TIMEOUT_MS) => AbortSignal.timeout(ms);
+
 export const truthy = (v) => v === true || ['true', '1', 'yes', 'on'].includes(String(v).toLowerCase());
 export const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -22,9 +28,19 @@ function errorText(data) {
   return data.error_description ?? data.error_message ?? (typeof e === 'string' ? e : null) ?? data.message ?? null;
 }
 
-/** fetch + JSON decode; throws "<label>: <provider message>" on non-2xx. */
-export async function requestJson(fetchImpl, url, init, label) {
-  const res = await fetchImpl(url, init);
+/**
+ * fetch + JSON decode; throws "<label>: <provider message>" on non-2xx.
+ * init.timeoutMs (default API_TIMEOUT_MS) bounds the whole request.
+ */
+export async function requestJson(fetchImpl, url, init = {}, label) {
+  const { timeoutMs = API_TIMEOUT_MS, ...rest } = init;
+  let res;
+  try {
+    res = await fetchImpl(url, { ...rest, signal: rest.signal ?? timeout(timeoutMs) });
+  } catch (err) {
+    if (err?.name === 'TimeoutError') throw new Error(`${label}: no response within ${Math.round(timeoutMs / 1000)}s`);
+    throw new Error(`${label}: ${err?.cause?.code ?? err?.message ?? err}`);
+  }
   const text = await res.text();
   let data;
   try {

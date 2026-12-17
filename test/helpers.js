@@ -13,6 +13,8 @@ export async function setup({ plan = 'pro', fetch, driverOverrides, config: extr
     jwtSecret: 'test-secret',
     publishMode: 'mock',
     workerIntervalMs: 60_000,
+    // Tests use fake hosts such as cdn.example; the URL guard has its own test.
+    allowPrivateUrls: true,
     ...extraConfig,
   });
   const app = buildApp(config, { fetch: fetch ?? (async () => new Response('{}')), driverOverrides });
