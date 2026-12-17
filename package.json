@@ -1,0 +1,28 @@
+{
+  "name": "v-uppost",
+  "version": "0.1.0",
+  "description": "Unified social media publishing API (Upload-Post compatible)",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "create-account": "node --disable-warning=ExperimentalWarning scripts/create-account.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bennywanai/v-upPost.git"
+  },
+  "license": "UNLICENSED",
+  "bugs": {
+    "url": "https://github.com/bennywanai/v-upPost/issues"
+  },
+  "homepage": "https://github.com/bennywanai/v-upPost#readme",
+  "dependencies": {
+    "@fastify/multipart": "^10.1.10",
+    "fastify": "^5.12.10"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  }
+}

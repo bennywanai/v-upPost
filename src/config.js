@@ -1,0 +1,31 @@
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+export const PLANS = {
+  free: { uploads_per_month: 10, profiles: 2, platforms_blocked: ['tiktok'] },
+  basic: { uploads_per_month: 1000, profiles: 5, platforms_blocked: [] },
+  pro: { uploads_per_month: 10000, profiles: 50, platforms_blocked: [] },
+  business: { uploads_per_month: Infinity, profiles: Infinity, platforms_blocked: [] },
+};
+
+export function loadConfig(overrides = {}) {
+  const env = process.env;
+  const port = Number(env.PORT ?? 3000);
+  const cfg = {
+    port,
+    host: env.HOST ?? '0.0.0.0',
+    dataDir: path.resolve(env.DATA_DIR ?? './data'),
+    publicUrl: (env.PUBLIC_URL ?? `http://localhost:${port}`).replace(/\/$/, ''),
+    jwtSecret: env.JWT_SECRET ?? null,
+    // mock: platforms without real credentials are simulated; live: they fail.
+    publishMode: env.PUBLISH_MODE ?? 'mock',
+    workerIntervalMs: Number(env.WORKER_INTERVAL_MS ?? 2000),
+    maxUploadBytes: Number(env.MAX_UPLOAD_BYTES ?? 2 * 1024 ** 3),
+    ...overrides,
+  };
+  if (!cfg.jwtSecret) {
+    cfg.jwtSecret = crypto.randomBytes(32).toString('hex');
+    cfg.jwtSecretEphemeral = true;
+  }
+  return cfg;
+}
