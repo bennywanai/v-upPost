@@ -8,6 +8,8 @@ export const PLANS = {
   business: { uploads_per_month: Infinity, profiles: Infinity, platforms_blocked: [] },
 };
 
+const pair = (id, secret) => (id && secret ? { id, secret } : null);
+
 export function loadConfig(overrides = {}) {
   const env = process.env;
   const port = Number(env.PORT ?? 3000);
@@ -21,6 +23,16 @@ export function loadConfig(overrides = {}) {
     publishMode: env.PUBLISH_MODE ?? 'mock',
     workerIntervalMs: Number(env.WORKER_INTERVAL_MS ?? 2000),
     maxUploadBytes: Number(env.MAX_UPLOAD_BYTES ?? 2 * 1024 ** 3),
+    // Encrypts OAuth tokens at rest. Strongly recommended once real accounts are connected.
+    encryptionKey: env.ENCRYPTION_KEY ?? null,
+    oauth: {
+      youtube: pair(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET),
+      tiktok: pair(env.TIKTOK_CLIENT_KEY, env.TIKTOK_CLIENT_SECRET),
+      facebook: pair(env.FACEBOOK_APP_ID, env.FACEBOOK_APP_SECRET),
+      instagram: pair(env.INSTAGRAM_APP_ID, env.INSTAGRAM_APP_SECRET),
+      threads: pair(env.THREADS_APP_ID, env.THREADS_APP_SECRET),
+    },
+    metaGraphVersion: env.META_GRAPH_VERSION ?? 'v23.0',
     ...overrides,
   };
   if (!cfg.jwtSecret) {

@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { isEncrypted } from './secretBox.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS accounts (
@@ -57,6 +58,13 @@ CREATE TABLE IF NOT EXISTS post_results (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (post_id, platform)
 );
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state TEXT PRIMARY KEY,
+  platform TEXT NOT NULL,
+  connect_token TEXT NOT NULL,
+  code_verifier TEXT,
+  expires_at TEXT NOT NULL
+);
 `;
 
 export const now = () => new Date().toISOString();
@@ -71,7 +79,7 @@ export function openDb(file) {
 }
 
 /** Thin data-access layer: every SQL statement lives here. */
-export function createRepo(db) {
+export function createRepo(db, { box = null } = {}) {
   const one = (sql, ...a) => db.prepare(sql).get(...a);
   const all = (sql, ...a) => db.prepare(sql).all(...a);
   const run = (sql, ...a) => db.prepare(sql).run(...a);
@@ -83,6 +91,16 @@ export function createRepo(db) {
       options: JSON.parse(row.options),
       platforms: JSON.parse(row.platforms),
     };
+
+  const sealCreds = (c) => {
+    const json = JSON.stringify(c ?? {});
+    return box ? box.encrypt(json) : json;
+  };
+  const openCreds = (stored) => {
+    if (!isEncrypted(stored)) return JSON.parse(stored);
+    if (!box) throw new Error('credentials are encrypted but ENCRYPTION_KEY is not set');
+    return JSON.parse(box.decrypt(stored));
+  };
 
   return {
     db,
@@ -123,12 +141,14 @@ export function createRepo(db) {
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (profile_id, platform) DO UPDATE SET
            handle = excluded.handle, driver = excluded.driver, credentials = excluded.credentials`,
-        profileId, platform, handle ?? null, driver, JSON.stringify(credentials ?? {}), now(),
+        profileId, platform, handle ?? null, driver, sealCreds(credentials), now(),
       );
     },
+    updateCredentials: (id, credentials) =>
+      run('UPDATE social_accounts SET credentials = ? WHERE id = ?', sealCreds(credentials), id),
     socialAccounts(profileId) {
       return all('SELECT * FROM social_accounts WHERE profile_id = ? ORDER BY platform', profileId).map(
-        (r) => ({ ...r, credentials: JSON.parse(r.credentials) }),
+        (r) => ({ ...r, credentials: openCreds(r.credentials) }),
       );
     },
     deleteSocialAccount: (profileId, platform) =>
@@ -190,6 +210,21 @@ export function createRepo(db) {
       ),
     /** Posts left in 'processing' by a crashed process go back to the queue on startup. */
     requeueStale: () => run("UPDATE posts SET status = 'queued' WHERE status = 'processing'"),
+
+    saveOauthState({ state, platform, connectToken, codeVerifier, ttlSeconds = 600 }) {
+      run('DELETE FROM oauth_states WHERE expires_at < ?', now());
+      run(
+        'INSERT INTO oauth_states (state, platform, connect_token, code_verifier, expires_at) VALUES (?, ?, ?, ?, ?)',
+        state, platform, connectToken, codeVerifier ?? null, new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+      );
+    },
+    /** One-time read: the state row is deleted whether or not it is still valid. */
+    takeOauthState(state) {
+      const row = one('SELECT * FROM oauth_states WHERE state = ?', state);
+      if (!row) return null;
+      run('DELETE FROM oauth_states WHERE state = ?', state);
+      return row.expires_at < now() ? null : row;
+    },
 
     results: (postId) =>
       all('SELECT platform, status, platform_post_id, url, error, updated_at FROM post_results WHERE post_id = ? ORDER BY platform', postId),

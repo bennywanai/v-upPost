@@ -4,7 +4,7 @@ import path from 'node:path';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 
-export async function setup({ plan = 'pro', fetch, driverOverrides } = {}) {
+export async function setup({ plan = 'pro', fetch, driverOverrides, config: extraConfig = {} } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vup-test-'));
   const config = loadConfig({
     dataDir,
@@ -13,6 +13,7 @@ export async function setup({ plan = 'pro', fetch, driverOverrides } = {}) {
     jwtSecret: 'test-secret',
     publishMode: 'mock',
     workerIntervalMs: 60_000,
+    ...extraConfig,
   });
   const app = buildApp(config, { fetch: fetch ?? (async () => new Response('{}')), driverOverrides });
   await app.ready();

@@ -30,7 +30,7 @@ export function serializePost(repo, post) {
   };
 }
 
-export function createPublisher({ repo, drivers, fetch: fetchImpl = fetch, log = console }) {
+export function createPublisher({ repo, drivers, mediaUrl, fetch: fetchImpl = fetch, log = console }) {
   async function publishOne(post, platform, social) {
     if (!social) return { status: 'failed', error: `no ${platform} account connected to this profile` };
     const driver = drivers.get(platform, social.driver);
@@ -42,6 +42,11 @@ export function createPublisher({ repo, drivers, fetch: fetchImpl = fetch, log =
         media: post.media,
         options: post.options[platform] ?? {},
         credentials: social.credentials,
+        saveCredentials: async (next) => {
+          repo.updateCredentials(social.id, next);
+          social.credentials = next;
+        },
+        mediaUrl,
       });
       return { status: 'success', platformPostId: out.platformPostId, url: out.url };
     } catch (err) {

@@ -2,7 +2,7 @@
 
 一个统一的社交媒体发布 API：调用一次就能把视频、图片或文字发到多个平台。接口路径和参数对齐 [Upload-Post](https://www.upload-post.com/)，所以已有的 n8n、Make 或脚本工作流只要换掉 base URL 和 API Key 就能迁过来。
 
-调研笔记见 [docs/RESEARCH.md](docs/RESEARCH.md)。
+调研笔记见 [docs/RESEARCH.md](docs/RESEARCH.md)，各平台的开发者应用怎么申请、怎么配置见 [docs/PLATFORM_SETUP.md](docs/PLATFORM_SETUP.md)。
 
 ## 当前状态（MVP）
 
@@ -15,8 +15,10 @@
 | 状态查询、历史、取消定时任务、重试失败的平台 | ✅ |
 | 发布前按平台校验（标题必填、字数、图片数、内容类型） | ✅ |
 | Webhook 回调，带 HMAC-SHA256 签名 | ✅ |
-| 真实发布：**Telegram**、**Bluesky** | ✅ |
-| 真实发布：TikTok、YouTube、Instagram、Facebook、X、LinkedIn 等 | 🚧 目前由 mock 驱动模拟。每个平台都要先申请开发者应用并通过审核 |
+| 真实发布：**Telegram**、**Bluesky**（填写凭据即可连接） | ✅ |
+| 真实发布：**YouTube**、**TikTok**、**Facebook 主页**、**Instagram**、**Threads**（OAuth 登录，token 自动续期） | ✅ 需要先在各平台创建应用并填好环境变量，见 [PLATFORM_SETUP](docs/PLATFORM_SETUP.md) |
+| OAuth token 加密存储（AES-256-GCM） | ✅ 需要设置 `ENCRYPTION_KEY` |
+| 真实发布：X、LinkedIn、Pinterest、Reddit 等 | 🚧 目前由 mock 驱动模拟 |
 
 ## 快速开始
 
@@ -47,6 +49,15 @@ JWT_SECRET=change-me npm start
 | `PUBLISH_MODE` | `mock` | `mock`：没有真实驱动的平台用模拟发布；`live`：只允许真实驱动 |
 | `WORKER_INTERVAL_MS` | `2000` | 队列和定时任务的轮询间隔 |
 | `MAX_UPLOAD_BYTES` | 2 GiB | 单个文件的大小上限 |
+| `ENCRYPTION_KEY` | 无 | 用来加密数据库里的 OAuth token。接入真实账号后务必设置，设置后不要更换 |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 无 | YouTube |
+| `TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET` | 无 | TikTok |
+| `FACEBOOK_APP_ID` / `FACEBOOK_APP_SECRET` | 无 | Facebook 主页 |
+| `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` | 无 | Instagram（使用 Instagram 登录） |
+| `THREADS_APP_ID` / `THREADS_APP_SECRET` | 无 | Threads |
+| `META_GRAPH_VERSION` | `v23.0` | Facebook 和 Instagram 使用的 Graph API 版本 |
+
+某个平台的 ID 和 Secret 都填了，它的 OAuth 驱动才会启用。OAuth 回调地址固定为 `${PUBLIC_URL}/oauth/<platform>/callback`。
 
 ## 用法示例
 
@@ -94,7 +105,9 @@ curl -X POST localhost:3000/api/upload -H "Authorization: Apikey $KEY" -F user=a
 - `title`、`description`：标题和正文。
 - `scheduled_date`：ISO-8601 时间，传了就定时发布。
 - `async_upload=true`：异步发布，立即返回。
-- `<平台>_<选项>`：平台专属参数，原样传给该平台的驱动，例如 `youtube_privacy_status`。
+- `<平台>_<选项>`：平台专属参数，原样传给该平台的驱动，例如 `youtube_privacy_status`、`tiktok_privacy_level`、`facebook_page_id`。完整列表见 [PLATFORM_SETUP](docs/PLATFORM_SETUP.md)。
+
+TikTok、Instagram 和 Threads 要等平台处理完媒体，同步请求可能要等几分钟，建议用 `async_upload=true` 加 webhook。
 
 返回的状态有：`processing`、`queued`、`scheduled`、`completed`、`partial`（部分平台失败）、`failed`、`cancelled`。每个平台的结果在 `results.<platform>` 里。
 
@@ -111,17 +124,27 @@ src/
   platforms/
     rules.js        各平台的约束（类型、字数、标题、图片数）
     index.js        驱动注册表（真实驱动优先，mock 兜底）
+    youtube.js      YouTube Data API v3（Google OAuth + PKCE，resumable 上传）
+    tiktok.js       TikTok Content Posting API（Direct Post，分片上传，轮询发布状态）
+    meta.js         Facebook 主页、Instagram、Threads（Graph API，容器式发布）
     telegram.js     Telegram Bot API
     bluesky.js      AT Protocol
     mock.js         模拟驱动
+    http.js         OAuth 和 HTTP 公共工具
+  secretBox.js      token 加密
 ```
 
-新增一个平台只需要写一个驱动，实现 `{ name, connectFields, verify(credentials), publish({ post, caption, media, options, credentials }) }`，再到 `platforms/index.js` 里注册。需要 OAuth 的平台要再加授权回调路由，替换掉托管页上的表单。
+新增一个平台只需要写一个驱动，再到 `platforms/index.js` 里注册。驱动有两种：
+
+- **凭据型**：实现 `{ name, connectFields, verify(credentials), publish(...) }`。托管页会显示一个表单让用户填凭据。
+- **OAuth 型**：实现 `{ name, oauth: true, usesPkce, authorizeUrl(...), exchange(...), publish(...) }`。授权、回调、state 校验和 cookie 防 CSRF 都由 `app.js` 统一处理。
+
+`publish` 收到的参数是 `{ post, caption, media, options, credentials, saveCredentials, mediaUrl }`。token 续期后调用 `saveCredentials` 保存；`mediaUrl(item)` 返回该媒体的公网 URL。
 
 ## 路线图
 
-1. 接入官方 OAuth：YouTube（Data API v3）、TikTok（Content Posting API，需要审核）、Meta（Instagram/Facebook/Threads Graph API）、LinkedIn、X。
-2. 社交账号凭据加密存储。目前在 SQLite 里是明文。
+1. 接入 LinkedIn、X、Pinterest、Reddit 的 OAuth。
+2. 用真实账号把 TikTok、YouTube、Meta 的驱动完整跑一遍。目前只用模拟的平台 API 测过，见下方测试说明。
 3. 媒体存储换成 S3/R2，发布完成后清理；大文件分片上传。
 4. 数据分析：拉取各平台的播放、点赞数据。
 5. JS 和 Python SDK、MCP Server、n8n 节点。
@@ -133,3 +156,5 @@ src/
 ```bash
 npm test
 ```
+
+TikTok、YouTube、Meta 的驱动测试用的是脚本化的假平台 API（`test/fakeFetch.js`），请求和响应按各平台官方文档构造。没有连过真实平台，所以拿到开发者应用后，请先按 [PLATFORM_SETUP](docs/PLATFORM_SETUP.md) 末尾的自测步骤用测试账号实际跑一遍。

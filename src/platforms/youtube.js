@@ -1,0 +1,147 @@
+import { mediaBlob } from './media.js';
+import { form, requestJson, truthy } from './http.js';
+
+const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const API = 'https://www.googleapis.com/youtube/v3';
+const UPLOAD = 'https://www.googleapis.com/upload/youtube/v3/videos';
+const SCOPES = ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly'];
+
+/**
+ * YouTube Data API v3 with Google OAuth (offline access + PKCE).
+ * Upload uses the resumable protocol in one PUT; the file is streamed from disk.
+ *
+ * Options (youtube_<name>): privacy_status (public|unlisted|private, default public),
+ * tags (comma list), category_id (default 22), made_for_kids, publish_at (ISO, needs privacy private).
+ */
+export function youtubeDriver({ clientId, clientSecret, fetch: fetchImpl = fetch }) {
+  async function refresh(credentials, saveCredentials) {
+    if (credentials.expires_at - 60_000 > Date.now()) return credentials.access_token;
+    const { data } = await requestJson(
+      fetchImpl,
+      TOKEN_URL,
+      {
+        method: 'POST',
+        body: form({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: credentials.refresh_token,
+          grant_type: 'refresh_token',
+        }),
+      },
+      'google token refresh (reconnect the account if this persists)',
+    );
+    const next = {
+      ...credentials,
+      access_token: data.access_token,
+      expires_at: Date.now() + data.expires_in * 1000,
+      ...(data.refresh_token ? { refresh_token: data.refresh_token } : {}),
+    };
+    await saveCredentials(next);
+    return next.access_token;
+  }
+
+  return {
+    name: 'youtube',
+    oauth: true,
+    usesPkce: true,
+    connectFields: [],
+
+    authorizeUrl({ redirectUri, state, codeChallenge }) {
+      const q = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        response_type: 'code',
+        scope: SCOPES.join(' '),
+        access_type: 'offline',
+        prompt: 'consent',
+        include_granted_scopes: 'true',
+        state,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      });
+      return `${AUTH_URL}?${q}`;
+    },
+
+    async exchange({ code, redirectUri, codeVerifier }) {
+      const { data: tok } = await requestJson(
+        fetchImpl,
+        TOKEN_URL,
+        {
+          method: 'POST',
+          body: form({
+            code,
+            client_id: clientId,
+            client_secret: clientSecret,
+            redirect_uri: redirectUri,
+            grant_type: 'authorization_code',
+            code_verifier: codeVerifier,
+          }),
+        },
+        'google token',
+      );
+      if (!tok.refresh_token) throw new Error('Google returned no refresh token; please connect again');
+      const { data: ch } = await requestJson(
+        fetchImpl,
+        `${API}/channels?part=snippet&mine=true`,
+        { headers: { authorization: `Bearer ${tok.access_token}` } },
+        'youtube channels',
+      );
+      const channel = ch.items?.[0];
+      if (!channel) throw new Error('this Google account has no YouTube channel');
+      return {
+        handle: channel.snippet.customUrl ?? channel.snippet.title,
+        credentials: {
+          access_token: tok.access_token,
+          refresh_token: tok.refresh_token,
+          expires_at: Date.now() + tok.expires_in * 1000,
+          channel_id: channel.id,
+        },
+      };
+    },
+
+    async publish({ post, media, options, credentials, saveCredentials }) {
+      const token = await refresh(credentials, saveCredentials);
+      const blob = await mediaBlob(media[0], fetchImpl);
+      const tags = options.tags ? String(options.tags).split(',').map((t) => t.trim()).filter(Boolean) : undefined;
+      const metadata = {
+        snippet: {
+          title: post.title,
+          description: post.description ?? '',
+          categoryId: String(options.category_id ?? '22'),
+          ...(tags ? { tags } : {}),
+        },
+        status: {
+          privacyStatus: options.privacy_status ?? (options.publish_at ? 'private' : 'public'),
+          selfDeclaredMadeForKids: truthy(options.made_for_kids),
+          ...(options.publish_at ? { publishAt: new Date(options.publish_at).toISOString() } : {}),
+        },
+      };
+      const mime = blob.type || 'video/*';
+      const { res } = await requestJson(
+        fetchImpl,
+        `${UPLOAD}?uploadType=resumable&part=snippet,status`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json; charset=UTF-8',
+            'x-upload-content-type': mime,
+            'x-upload-content-length': String(blob.size),
+          },
+          body: JSON.stringify(metadata),
+        },
+        'youtube upload init',
+      );
+      const location = res.headers.get('location');
+      if (!location) throw new Error('youtube upload init: no upload URL returned');
+      const { data: video } = await requestJson(
+        fetchImpl,
+        location,
+        { method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': mime }, body: blob },
+        'youtube upload',
+      );
+      return { platformPostId: video.id, url: `https://www.youtube.com/watch?v=${video.id}` };
+    },
+  };
+}

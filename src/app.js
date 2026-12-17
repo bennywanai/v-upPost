@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import Fastify from 'fastify';
 import multipart from '@fastify/multipart';
@@ -12,6 +13,8 @@ import { PLATFORMS, PLATFORM_NAMES, validatePost } from './platforms/rules.js';
 import { createPublisher, serializePost } from './publisher.js';
 import { createWorker } from './worker.js';
 import { renderConnectPage } from './connectPage.js';
+import { createSecretBox } from './secretBox.js';
+import { pkcePair } from './platforms/http.js';
 
 class HttpError extends Error {
   constructor(statusCode, message, details) {
@@ -22,6 +25,12 @@ class HttpError extends Error {
 }
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const MEDIA_NAME_RE = /^[0-9a-f-]{36}(\.[a-z0-9]{1,7})?$/;
+const MIME_BY_EXT = {
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.m4v': 'video/x-m4v',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif',
+};
+const isLocalHost = (h) => h === 'localhost' || h.endsWith('.localhost') || h === '[::1]' || /^127\./.test(h) || h === '0.0.0.0';
 const isHttpUrl = (s) => {
   try {
     return ['http:', 'https:'].includes(new URL(s).protocol);
@@ -45,10 +54,26 @@ const monthStart = () => {
  */
 export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, logger = false } = {}) {
   const db = openDb(config.dbFile ?? path.join(config.dataDir, 'v-uppost.db'));
-  const repo = createRepo(db);
-  const storage = createStorage(path.join(config.dataDir, 'media'));
-  const drivers = createDrivers({ publishMode: config.publishMode, fetch: fetchImpl, overrides: driverOverrides });
-  const publisher = createPublisher({ repo, drivers, fetch: fetchImpl });
+  const repo = createRepo(db, { box: createSecretBox(config.encryptionKey) });
+  const mediaDir = path.join(config.dataDir, 'media');
+  const storage = createStorage(mediaDir);
+  const drivers = createDrivers({
+    publishMode: config.publishMode,
+    fetch: fetchImpl,
+    oauth: config.oauth ?? {},
+    metaGraphVersion: config.metaGraphVersion,
+    overrides: driverOverrides,
+  });
+  const publicHost = new URL(config.publicUrl).hostname;
+  /** Public URL of a media item, for platforms that fetch media themselves (Instagram, Threads, TikTok photos). */
+  const mediaUrl = (item) => {
+    if (item.url) return item.url;
+    if (isLocalHost(publicHost)) {
+      throw new Error('this platform downloads media from a public URL: set PUBLIC_URL to an internet-reachable address');
+    }
+    return `${config.publicUrl}/media/${path.basename(item.path)}`;
+  };
+  const publisher = createPublisher({ repo, drivers, mediaUrl, fetch: fetchImpl });
   const worker = createWorker({ repo, publisher, intervalMs: config.workerIntervalMs });
 
   const app = Fastify({ logger, bodyLimit: 1024 * 1024 });
@@ -213,8 +238,23 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
   // ---------- public routes ----------
   app.get('/health', async () => ({ ok: true }));
+  // Uploaded media under unguessable names, fetched by platforms that pull from a URL.
+  app.get('/media/:file', async (req, reply) => {
+    const name = req.params.file;
+    const file = path.join(mediaDir, name);
+    if (!MEDIA_NAME_RE.test(name) || !fs.existsSync(file)) throw new HttpError(404, 'not found');
+    const { size } = fs.statSync(file);
+    return reply
+      .type(MIME_BY_EXT[path.extname(name)] ?? 'application/octet-stream')
+      .header('content-length', size)
+      .header('cache-control', 'private, max-age=86400')
+      .send(fs.createReadStream(file));
+  });
   app.get('/api/platforms', async () =>
-    Object.entries(PLATFORMS).map(([name, r]) => ({ name, ...r, live_driver: drivers.available(name).some((d) => d.name !== 'mock') })),
+    Object.entries(PLATFORMS).map(([name, r]) => {
+      const live = drivers.available(name).find((d) => d.name !== 'mock');
+      return { name, ...r, live_driver: !!live, connect: live ? (live.oauth ? 'oauth' : 'credentials') : null };
+    }),
   );
 
   // ---------- authenticated API ----------
@@ -396,7 +436,7 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
     const platform = req.params.platform;
     try {
       if (!ctx.platforms.includes(platform)) throw new HttpError(400, 'platform not allowed by this link');
-      const driver = drivers.available(platform).find((d) => d.name === req.body.driver);
+      const driver = drivers.available(platform).find((d) => d.name === req.body.driver && !d.oauth);
       if (!driver) throw new HttpError(400, 'this connection method is not available');
       const credentials = Object.fromEntries(driver.connectFields.map((f) => [f.name, (req.body[f.name] ?? '').trim()]));
       const { handle } = await driver.verify(credentials);
@@ -406,6 +446,64 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
       return showConnect(reply.code(400), token, { error: `${platform}: ${err.message}` });
     }
   });
+  // ---------- OAuth ----------
+  const redirectUriFor = (platform) => `${config.publicUrl}/oauth/${platform}/callback`;
+  const secureCookie = config.publicUrl.startsWith('https://') ? '; Secure' : '';
+
+  app.get('/oauth/:platform/start', async (req, reply) => {
+    const { platform } = req.params;
+    const token = req.query.token;
+    try {
+      const ctx = connectContext(token);
+      if (!ctx.platforms.includes(platform)) throw new HttpError(400, 'platform not allowed by this link');
+      const driver = drivers.available(platform).find((d) => d.oauth);
+      if (!driver) throw new HttpError(400, `${platform} OAuth is not configured on this server`);
+      const state = crypto.randomBytes(24).toString('base64url');
+      const pkce = driver.usesPkce ? pkcePair() : null;
+      repo.saveOauthState({ state, platform, connectToken: token, codeVerifier: pkce?.verifier });
+      return reply
+        .header('set-cookie', `vup_oauth=${state}; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=600${secureCookie}`)
+        .redirect(driver.authorizeUrl({ redirectUri: redirectUriFor(platform), state, codeChallenge: pkce?.challenge }), 302);
+    } catch (err) {
+      return htmlError(reply, err);
+    }
+  });
+
+  app.get('/oauth/:platform/callback', async (req, reply) => {
+    const { platform } = req.params;
+    const { state, code } = req.query;
+    const cookie = /(?:^|;\s*)vup_oauth=([^;]+)/.exec(req.headers.cookie ?? '')?.[1];
+    const row = state ? repo.takeOauthState(String(state)) : null;
+    if (!row || row.platform !== platform || cookie !== state) {
+      return htmlError(reply, new HttpError(400, 'this sign-in attempt expired or did not start in this browser; please start again'));
+    }
+    reply.header('set-cookie', `vup_oauth=; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=0${secureCookie}`);
+    let ctx;
+    try {
+      ctx = connectContext(row.connect_token);
+    } catch (err) {
+      return htmlError(reply, err);
+    }
+    try {
+      if (req.query.error) {
+        throw new Error(String(req.query.error_description ?? req.query.error_reason ?? req.query.error));
+      }
+      if (!code) throw new Error('no authorization code returned');
+      const driver = drivers.available(platform).find((d) => d.oauth);
+      if (!driver) throw new Error('OAuth is not configured');
+      const { handle, credentials } = await driver.exchange({
+        code: String(code),
+        redirectUri: redirectUriFor(platform),
+        codeVerifier: row.code_verifier,
+      });
+      repo.upsertSocialAccount({ profileId: ctx.profile.id, platform, handle, driver: driver.name, credentials });
+      return reply.redirect(`/connect?token=${encodeURIComponent(row.connect_token)}&ok=${encodeURIComponent(platform)}`, 303);
+    } catch (err) {
+      req.log.warn({ platform, err: err.message }, 'oauth callback failed');
+      return showConnect(reply.code(400), row.connect_token, { error: `${platform}: ${err.message}` });
+    }
+  });
+
   app.post('/connect/:platform/disconnect', async (req, reply) => {
     try {
       const { profile } = connectContext(req.body?.token);

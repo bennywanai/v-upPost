@@ -10,8 +10,10 @@ export function renderConnectPage({ token, profile, platforms, connected, driver
       const acct = connected.get(p);
       const forms = drivers
         .available(p)
-        .map(
-          (d) => `
+        .map((d) =>
+          d.oauth
+            ? `<p><a class="button" href="/oauth/${esc(p)}/start?token=${encodeURIComponent(token)}">${acct ? 'Reconnect' : 'Connect'} with ${esc(PLATFORMS[p].label)}</a></p>`
+            : `
         <form method="post" action="/connect/${esc(p)}">
           <input type="hidden" name="token" value="${esc(token)}">
           <input type="hidden" name="driver" value="${esc(d.name)}">
@@ -49,6 +51,7 @@ export function renderConnectPage({ token, profile, platforms, connected, driver
   label{display:flex;flex-direction:column;font-size:.8rem;color:#52525b}
   input{padding:.4rem .5rem;border:1px solid #d4d4d8;border-radius:6px;font:inherit}
   button{padding:.45rem .9rem;border:0;border-radius:6px;background:#2563eb;color:#fff;font:inherit;cursor:pointer}
+  a.button{display:inline-block;padding:.45rem .9rem;border-radius:6px;background:#2563eb;color:#fff;text-decoration:none}
   button.secondary{background:#e4e4e7;color:#18181b}
   .ok{font-size:.8rem;font-weight:500;color:#15803d} .muted{color:#71717a}
   .msg{padding:.6rem .8rem;border-radius:6px;background:#dcfce7} .err{background:#fee2e2}
