@@ -58,6 +58,21 @@ CREATE TABLE IF NOT EXISTS post_results (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (post_id, platform)
 );
+CREATE TABLE IF NOT EXISTS post_metrics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  views INTEGER,
+  likes INTEGER,
+  comments INTEGER,
+  shares INTEGER,
+  saves INTEGER,
+  reach INTEGER,
+  raw TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS post_metrics_lookup ON post_metrics (post_id, platform, fetched_at);
 CREATE TABLE IF NOT EXISTS oauth_states (
   state TEXT PRIMARY KEY,
   platform TEXT NOT NULL,
@@ -225,6 +240,89 @@ export function createRepo(db, { box = null } = {}) {
       if (!row) return null;
       run('DELETE FROM oauth_states WHERE state = ?', state);
       return row.expires_at < now() ? null : row;
+    },
+
+    insertMetrics(postId, platform, m) {
+      run(
+        `INSERT INTO post_metrics (post_id, platform, fetched_at, views, likes, comments, shares, saves, reach, raw)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        postId, platform, now(), m.views ?? null, m.likes ?? null, m.comments ?? null, m.shares ?? null,
+        m.saves ?? null, m.reach ?? null, JSON.stringify(m.raw ?? null),
+      );
+    },
+    /** A failed fetch is recorded too, so the refresher backs off instead of retrying it every tick. */
+    insertMetricsError: (postId, platform, error) =>
+      run('INSERT INTO post_metrics (post_id, platform, fetched_at, error) VALUES (?, ?, ?, ?)', postId, platform, now(), error),
+    /** Per platform: the latest successful snapshot, plus the latest error if it is newer. */
+    latestMetrics(postId) {
+      const ok = all(
+        `SELECT m.platform, m.fetched_at, m.views, m.likes, m.comments, m.shares, m.saves, m.reach FROM post_metrics m
+         JOIN (SELECT platform, MAX(id) AS id FROM post_metrics WHERE post_id = ? AND error IS NULL GROUP BY platform) last
+           ON last.id = m.id`,
+        postId,
+      );
+      const errs = all(
+        `SELECT m.platform, m.fetched_at, m.error FROM post_metrics m
+         JOIN (SELECT platform, MAX(id) AS id FROM post_metrics WHERE post_id = ? GROUP BY platform) last
+           ON last.id = m.id
+         WHERE m.error IS NOT NULL`,
+        postId,
+      );
+      const out = {};
+      for (const { platform, ...m } of ok) out[platform] = { metrics: m, last_error: null };
+      for (const { platform, fetched_at, error } of errs) {
+        out[platform] = { metrics: out[platform]?.metrics ?? null, last_error: { at: fetched_at, message: error } };
+      }
+      return out;
+    },
+    metricsHistory: (postId, platform) =>
+      all(
+        `SELECT fetched_at, views, likes, comments, shares, saves, reach FROM post_metrics
+         WHERE post_id = ? AND platform = ? AND error IS NULL ORDER BY id`,
+        postId, platform,
+      ),
+    /**
+     * Published (post, platform) pairs whose stats are older than staleBefore,
+     * for posts created after since. Oldest snapshot first.
+     */
+    metricsDue({ since, staleBefore, limit = 50 }) {
+      return all(
+        `SELECT r.post_id, r.platform, MAX(m.fetched_at) AS last_fetched
+         FROM post_results r
+         JOIN posts p ON p.id = r.post_id
+         LEFT JOIN post_metrics m ON m.post_id = r.post_id AND m.platform = r.platform
+         WHERE r.status = 'success' AND r.platform_post_id IS NOT NULL AND p.created_at >= ?
+         GROUP BY r.post_id, r.platform
+         HAVING last_fetched IS NULL OR last_fetched < ?
+         ORDER BY last_fetched IS NOT NULL, last_fetched
+         LIMIT ?`,
+        since, staleBefore, limit,
+      );
+    },
+    /** Posts of an account (optionally one profile/platform) with each platform's latest stats. */
+    analyticsRows(accountId, { profileId, platform, since }) {
+      const where = ['p.account_id = ?', "r.status = 'success'", 'p.created_at >= ?'];
+      const args = [accountId, since];
+      if (profileId) {
+        where.push('p.profile_id = ?');
+        args.push(profileId);
+      }
+      if (platform) {
+        where.push('r.platform = ?');
+        args.push(platform);
+      }
+      return all(
+        `SELECT p.id AS post_id, p.title, p.type, p.created_at, pr.username AS user, r.platform, r.url, r.platform_post_id,
+                m.fetched_at, m.views, m.likes, m.comments, m.shares, m.saves, m.reach
+         FROM posts p
+         JOIN profiles pr ON pr.id = p.profile_id
+         JOIN post_results r ON r.post_id = p.id
+         LEFT JOIN post_metrics m ON m.id = (
+           SELECT MAX(id) FROM post_metrics WHERE post_id = p.id AND platform = r.platform AND error IS NULL)
+         WHERE ${where.join(' AND ')}
+         ORDER BY p.created_at DESC, r.platform`,
+        ...args,
+      );
     },
 
     results: (postId) =>

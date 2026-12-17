@@ -1,9 +1,10 @@
 import { mediaBlob } from './media.js';
-import { form, requestJson, truthy, poll, defaultSleep } from './http.js';
+import { form, requestJson, truthy, poll, defaultSleep, num } from './http.js';
 
 const AUTH_URL = 'https://www.tiktok.com/v2/auth/authorize/';
 const API = 'https://open.tiktokapis.com/v2';
-const SCOPES = ['user.info.basic', 'user.info.profile', 'video.publish'];
+// video.list is needed for statistics. TikTok's public API has no comment endpoints.
+const SCOPES = ['user.info.basic', 'user.info.profile', 'video.publish', 'video.list'];
 const MB = 1024 * 1024;
 
 /**
@@ -96,6 +97,19 @@ export function tiktokDriver({
         handle: user.username ? `@${user.username}` : user.display_name ?? creds.open_id,
         credentials: { ...creds, username: user.username ?? null },
       };
+    },
+
+    async metrics({ platformPostId, credentials, saveCredentials }) {
+      if (!/^\d+$/.test(String(platformPostId))) {
+        throw new Error('TikTok gave no public video id for this post (e.g. a SELF_ONLY post), so statistics are unavailable');
+      }
+      const accessToken = await fresh(credentials, saveCredentials);
+      const data = await call('/video/query/?fields=id,view_count,like_count,comment_count,share_count,share_url', accessToken, {
+        filters: { video_ids: [String(platformPostId)] },
+      });
+      const v = data.videos?.[0];
+      if (!v) throw new Error('video not found (deleted, private, or the account lacks the video.list scope)');
+      return { views: num(v.view_count), likes: num(v.like_count), comments: num(v.comment_count), shares: num(v.share_count), saves: null, reach: null, raw: v };
     },
 
     async publish({ post, caption, media, options, credentials, saveCredentials, mediaUrl }) {

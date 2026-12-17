@@ -104,10 +104,39 @@ npm run smoke -- --key <KEY> --user acme --platform youtube
 | Instagram | `--platform instagram --type photo`，然后试默认的视频（Reels） | 需要第 4 步的公网地址 |
 | Threads | `--platform threads --type text` | 需要第 4 步的公网地址（文字帖除外） |
 
-## 6. 出问题时
+## 6. 数据统计和评论
+
+smoke 输出里有 `request_id`。发布成功后，过几分钟（等平台的数据开始累积），运行：
+
+```bash
+npm run engage -- --key <KEY> --request <request_id>
+```
+
+这条命令会立即从各平台拉取数据，并打印播放、点赞、评论、分享数。服务本身也会每小时自动刷新一次。
+
+列出评论（先用别的账号在视频下留一条评论）：
+
+```bash
+npm run engage -- --key <KEY> --request <request_id> --comments youtube
+```
+
+回复其中一条：
+
+```bash
+npm run engage -- --key <KEY> --request <request_id> --platform youtube --reply <评论ID> --text "谢谢观看！"
+```
+
+| 平台 | 数据统计 | 读取 / 回复评论 |
+| --- | --- | --- |
+| YouTube | ✅ 私有视频也能查 | ✅ 视频要允许评论。私有视频别人看不到也就没法评论，测试评论时请用 `--option youtube_privacy_status=unlisted` 发布，再用另一个账号打开链接留言 |
+| TikTok | ✅ 只有公开视频才有数据 | ❌ 公开 API 不支持 |
+| Instagram、Facebook、Threads | ✅ | ✅ |
+
+## 7. 出问题时
 
 - 先看 smoke 打印的错误，再看服务日志。日志里已经去掉了网址参数，不会记录 token 和授权 code。
 - `redirect_uri_mismatch`：后台登记的回调地址和 `PUBLIC_URL` 拼出来的地址不完全一致，包括端口和 http/https。
 - `access_denied` 或 `unauthorized`：授权的账号没有加到应用的测试用户里。
 - Instagram 报 `media processing error`：通常是媒体格式问题（图片必须是 JPEG），或者平台下载不到 `PUBLIC_URL`。
 - 修正后可以用 `POST /api/uploadposts/retry/<request_id>` 只重试失败的平台。
+- 查数据或评论时报权限不足（`insufficient permissions`、`#10`、`#200` 等）：账号是在加入新权限之前连接的，到连接页点 Reconnect 重新授权。

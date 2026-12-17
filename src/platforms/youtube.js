@@ -1,11 +1,16 @@
 import { mediaBlob } from './media.js';
-import { form, requestJson, truthy } from './http.js';
+import { form, requestJson, truthy, num } from './http.js';
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const API = 'https://www.googleapis.com/youtube/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/youtube/v3/videos';
-const SCOPES = ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly'];
+// force-ssl covers reading statistics and comments and replying to comments.
+const SCOPES = [
+  'https://www.googleapis.com/auth/youtube.upload',
+  'https://www.googleapis.com/auth/youtube.readonly',
+  'https://www.googleapis.com/auth/youtube.force-ssl',
+];
 
 /**
  * YouTube Data API v3 with Google OAuth (offline access + PKCE).
@@ -45,6 +50,18 @@ export function youtubeDriver({ clientId, clientSecret, clientAuth = 'body', fet
     await saveCredentials(next);
     return next.access_token;
   }
+
+  const authedGet = async (url, token, label) =>
+    (await requestJson(fetchImpl, url, { headers: { authorization: `Bearer ${token}` } }, label)).data;
+  const comment = (c, replyCount) => ({
+    id: c.id,
+    text: c.snippet.textDisplay ?? c.snippet.textOriginal,
+    author: c.snippet.authorDisplayName,
+    author_id: c.snippet.authorChannelId?.value ?? null,
+    created_at: c.snippet.publishedAt,
+    like_count: num(c.snippet.likeCount),
+    ...(replyCount !== undefined ? { reply_count: replyCount } : {}),
+  });
 
   return {
     name: 'youtube',
@@ -91,6 +108,49 @@ export function youtubeDriver({ clientId, clientSecret, clientAuth = 'body', fet
           channel_id: channel.id,
         },
       };
+    },
+
+    async metrics({ platformPostId, credentials, saveCredentials }) {
+      const token = await refresh(credentials, saveCredentials);
+      const data = await authedGet(`${API}/videos?part=statistics&id=${encodeURIComponent(platformPostId)}`, token, 'youtube statistics');
+      const s = data.items?.[0]?.statistics;
+      if (!s) throw new Error('video not found (deleted, or not visible to this account)');
+      return { views: num(s.viewCount), likes: num(s.likeCount), comments: num(s.commentCount), shares: null, saves: num(s.favoriteCount), reach: null, raw: s };
+    },
+
+    async listComments({ platformPostId, cursor, limit = 20, credentials, saveCredentials }) {
+      const token = await refresh(credentials, saveCredentials);
+      const q = new URLSearchParams({
+        part: 'snippet,replies',
+        videoId: platformPostId,
+        maxResults: String(Math.min(limit, 100)),
+        order: 'time',
+        textFormat: 'plainText',
+        ...(cursor ? { pageToken: cursor } : {}),
+      });
+      const data = await authedGet(`${API}/commentThreads?${q}`, token, 'youtube comments');
+      return {
+        comments: (data.items ?? []).map((t) => ({
+          ...comment(t.snippet.topLevelComment, num(t.snippet.totalReplyCount) ?? 0),
+          replies: (t.replies?.comments ?? []).map((r) => comment(r)),
+        })),
+        next_cursor: data.nextPageToken ?? null,
+      };
+    },
+
+    async replyComment({ commentId, text, credentials, saveCredentials }) {
+      const token = await refresh(credentials, saveCredentials);
+      const { data } = await requestJson(
+        fetchImpl,
+        `${API}/comments?part=snippet`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ snippet: { parentId: commentId, textOriginal: text } }),
+        },
+        'youtube reply',
+      );
+      return { id: data.id };
     },
 
     async publish({ post, media, options, credentials, saveCredentials }) {

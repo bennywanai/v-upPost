@@ -22,6 +22,9 @@ export function loadConfig(overrides = {}) {
     // mock: platforms without real credentials are simulated; live: they fail.
     publishMode: env.PUBLISH_MODE ?? 'mock',
     workerIntervalMs: Number(env.WORKER_INTERVAL_MS ?? 2000),
+    // Stats of published posts are refreshed this often, for posts up to this many days old.
+    metricsRefreshMinutes: Number(env.METRICS_REFRESH_MINUTES ?? 60),
+    metricsMaxAgeDays: Number(env.METRICS_MAX_AGE_DAYS ?? 30),
     maxUploadBytes: Number(env.MAX_UPLOAD_BYTES ?? 2 * 1024 ** 3),
     // Encrypts OAuth tokens at rest. Strongly recommended once real accounts are connected.
     encryptionKey: env.ENCRYPTION_KEY ?? null,

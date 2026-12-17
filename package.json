@@ -10,7 +10,8 @@
     "doctor": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/doctor.js",
     "smoke": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/smoke.js",
     "test-media": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/test-media.js",
-    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js",
+    "engage": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env scripts/engage.js"
   },
   "repository": {
     "type": "git",

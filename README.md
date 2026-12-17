@@ -18,6 +18,8 @@
 | 真实发布：**Telegram**、**Bluesky**（填写凭据即可连接） | ✅ |
 | 真实发布：**YouTube**、**TikTok**、**Facebook 主页**、**Instagram**、**Threads**（OAuth 登录，token 自动续期） | ✅ 需要先在各平台创建应用并填好环境变量，见 [PLATFORM_SETUP](docs/PLATFORM_SETUP.md) |
 | OAuth token 加密存储（AES-256-GCM） | ✅ 需要设置 `ENCRYPTION_KEY` |
+| **数据统计**：播放、点赞、评论、分享、收藏数；每小时自动刷新，保留历史；可按 profile 或平台汇总 | ✅ YouTube、TikTok、Instagram、Facebook、Threads |
+| **评论**：读取评论（含楼中楼回复），回复评论 | ✅ YouTube、Instagram、Facebook、Threads。TikTok 的公开 API 不提供评论接口 |
 | 真实发布：X、LinkedIn、Pinterest、Reddit 等 | 🚧 目前由 mock 驱动模拟 |
 
 ## 快速开始
@@ -46,6 +48,7 @@ JWT_SECRET=change-me npm start
 | `npm run connect -- start <platform> <profile>` / `finish '<url>'` | 在命令行完成 OAuth 连接，适用于浏览器访问不到服务的情况 |
 | `npm run smoke -- --key K --user U --platform p1,p2` | 对正在运行的服务做一次真实发布测试，自动生成测试媒体 |
 | `npm run test-media` | 用 ffmpeg 生成测试视频和图片 |
+| `npm run engage -- --key K --request R [--comments p \| --platform p --reply ID --text T]` | 查看已发布帖子的数据，列出评论，回复评论 |
 
 ### 环境变量
 
@@ -66,6 +69,8 @@ JWT_SECRET=change-me npm start
 | `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` | 无 | Instagram（使用 Instagram 登录） |
 | `THREADS_APP_ID` / `THREADS_APP_SECRET` | 无 | Threads |
 | `META_GRAPH_VERSION` | `v23.0` | Facebook 和 Instagram 使用的 Graph API 版本 |
+| `METRICS_REFRESH_MINUTES` | `60` | 数据自动刷新间隔 |
+| `METRICS_MAX_AGE_DAYS` | `30` | 只自动刷新这么多天内发布的帖子 |
 
 某个平台的 ID 和 Secret 都填了，它的 OAuth 驱动才会启用。OAuth 回调地址固定为 `${PUBLIC_URL}/oauth/<platform>/callback`。
 
@@ -101,6 +106,10 @@ curl -X POST localhost:3000/api/upload -H "Authorization: Apikey $KEY" -F user=a
 | GET | `/api/uploadposts/schedule` | 定时任务列表 |
 | DELETE | `/api/uploadposts/schedule/:job_id` | 取消定时任务 |
 | POST | `/api/uploadposts/retry/:request_id` | 只重试失败的平台 |
+| GET | `/api/uploadposts/analytics/:request_id?refresh=true&history=true` | 单个帖子在各平台的数据。`refresh` 立即从平台拉取，`history` 附带历史快照 |
+| GET | `/api/uploadposts/analytics?user=&platform=&days=30` | 汇总：总数、按平台分组，以及每个帖子的最新数据 |
+| GET | `/api/uploadposts/comments/:request_id?platform=&cursor=&limit=` | 读取评论；返回 `next_cursor` 用于翻页 |
+| POST | `/api/uploadposts/comments/:request_id/reply` | 回复评论：`{ platform, comment_id, text }` |
 | POST/GET/DELETE | `/api/uploadposts/users[/:username]` | Profile 管理 |
 | DELETE | `/api/uploadposts/users/:username/social/:platform` | 断开某个平台的账号 |
 | POST | `/api/uploadposts/users/generate-jwt` | 生成连接链接（有效期 1 小时），可选 `platforms`、`redirect_url` |
@@ -121,6 +130,14 @@ TikTok、Instagram 和 Threads 要等平台处理完媒体，同步请求可能�
 
 返回的状态有：`processing`、`queued`、`scheduled`、`completed`、`partial`（部分平台失败）、`failed`、`cancelled`。每个平台的结果在 `results.<platform>` 里。
 
+### 数据统计和评论
+
+- 发布成功后，服务每 `METRICS_REFRESH_MINUTES`（默认 60）分钟自动刷新一次数据，只刷新 `METRICS_MAX_AGE_DAYS`（默认 30）天内的帖子。每次刷新都保留一条快照，可以用来画趋势图。
+- 字段统一为 `views`、`likes`、`comments`、`shares`、`saves`、`reach`，平台不提供的字段为 `null`。
+- 拉取失败（例如额度用完）会记在 `last_error` 里，上一次成功的数据仍然保留，下一个刷新周期再重试。
+- 平台不支持的操作返回 `501`，平台接口报错返回 `502` 并带上平台原始的错误信息。
+- 评论统一格式为 `{ id, text, author, author_id, created_at, like_count, reply_count, replies[] }`。回复评论时传 `comment_id`；在 Threads 上，回复本身会作为一条新帖子发出。
+
 Webhook 在发布结束时以 `POST` 发出，请求体是 `{"event":"post.finished","data":{...}}`，请求头 `X-VUP-Signature: sha256=<hex>` 是用 webhook 密钥对请求体做的 HMAC-SHA256。
 
 ## 架构
@@ -130,6 +147,7 @@ src/
   app.js            HTTP 路由（Fastify）、鉴权、输入解析、配额、托管连接页
   db.js             SQLite schema 和数据访问层（所有 SQL 都在这里）
   publisher.js      把一个帖子并行发到各平台，汇总状态，发 webhook
+  engagement.js     已发布帖子的数据统计和评论（复用发布时的驱动和 token）
   worker.js         轮询队列和到期的定时任务；用状态迁移做原子抢占
   platforms/
     rules.js        各平台的约束（类型、字数、标题、图片数）
@@ -156,7 +174,7 @@ src/
 1. 接入 LinkedIn、X、Pinterest、Reddit 的 OAuth。
 2. 用真实账号把 TikTok、YouTube、Meta 的驱动完整跑一遍。目前只用模拟的平台 API 测过，见下方测试说明。
 3. 媒体存储换成 S3/R2，发布完成后清理；大文件分片上传。
-4. 数据分析：拉取各平台的播放、点赞数据。
+4. 新评论推送：定时拉取评论，有新评论时发 webhook，便于自动回复。
 5. JS 和 Python SDK、MCP Server、n8n 节点。
 6. 计费（Stripe）和控制台前端。
 7. 多实例部署：把队列换成 Postgres `SKIP LOCKED` 或 Redis。

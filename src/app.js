@@ -16,6 +16,7 @@ import { renderConnectPage } from './connectPage.js';
 import { createSecretBox } from './secretBox.js';
 import { HttpError } from './errors.js';
 import { createOauthFlow } from './oauthFlow.js';
+import { createEngagement } from './engagement.js';
 
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -68,7 +69,15 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
     return `${config.publicUrl}/media/${path.basename(item.path)}`;
   };
   const publisher = createPublisher({ repo, drivers, mediaUrl, fetch: fetchImpl });
-  const worker = createWorker({ repo, publisher, intervalMs: config.workerIntervalMs });
+  const engagement = createEngagement({ repo, drivers });
+  const worker = createWorker({
+    repo,
+    publisher,
+    engagement,
+    intervalMs: config.workerIntervalMs,
+    metricsRefreshMinutes: config.metricsRefreshMinutes,
+    metricsMaxAgeDays: config.metricsMaxAgeDays,
+  });
 
   const app = Fastify({ logger, bodyLimit: 1024 * 1024 });
   app.register(multipart, { limits: { fileSize: config.maxUploadBytes, files: 40 } });
@@ -86,10 +95,12 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
   app.setErrorHandler((err, req, reply) => {
     const status = err.statusCode ?? 500;
-    if (status >= 500) req.log.error(err);
+    // HttpErrors are deliberate (e.g. 501 unsupported, 502 platform error); anything else 5xx is a bug.
+    const expose = status < 500 || err instanceof HttpError;
+    if (!expose) req.log.error(err);
     reply.code(status).send({
       success: false,
-      error: status >= 500 ? 'internal error' : err.message,
+      error: expose ? err.message : 'internal error',
       ...(err.details ? { details: err.details } : {}),
     });
   });
@@ -249,7 +260,13 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
   app.get('/api/platforms', async () =>
     Object.entries(PLATFORMS).map(([name, r]) => {
       const live = drivers.available(name).find((d) => d.name !== 'mock');
-      return { name, ...r, live_driver: !!live, connect: live ? (live.oauth ? 'oauth' : 'credentials') : null };
+      return {
+        name,
+        ...r,
+        live_driver: !!live,
+        connect: live ? (live.oauth ? 'oauth' : 'credentials') : null,
+        ...engagement.capabilities(name),
+      };
     }),
   );
 
@@ -380,6 +397,86 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
       }
       storage.remove(post.media);
       return { success: true };
+    });
+
+    // ---------- statistics ----------
+    const ownPost = (req, id) => {
+      const post = repo.postForAccount(req.account.id, String(id));
+      if (!post) throw new HttpError(404, 'post not found');
+      return post;
+    };
+
+    api.get('/api/uploadposts/analytics/:request_id', async (req) => {
+      const post = ownPost(req, req.params.request_id);
+      const refreshErrors = truthy(req.query.refresh) ? await engagement.refreshAll(post) : {};
+      const latest = repo.latestMetrics(post.id);
+      const platforms = {};
+      for (const r of repo.results(post.id)) {
+        if (r.status !== 'success') continue;
+        platforms[r.platform] = {
+          url: r.url,
+          post_id: r.platform_post_id,
+          metrics: latest[r.platform]?.metrics ?? null,
+          last_error: refreshErrors[r.platform] ? { at: new Date().toISOString(), message: refreshErrors[r.platform] } : latest[r.platform]?.last_error ?? null,
+          ...(truthy(req.query.history) ? { history: repo.metricsHistory(post.id, r.platform) } : {}),
+        };
+      }
+      return { success: true, request_id: post.id, title: post.title, created_at: post.created_at, platforms };
+    });
+
+    api.get('/api/uploadposts/analytics', async (req) => {
+      const days = Math.min(Math.max(Number(req.query.days) || 30, 1), 365);
+      const profile = req.query.user ? requireProfile(req.account, req.query.user) : null;
+      const rows = repo.analyticsRows(req.account.id, {
+        profileId: profile?.id,
+        platform: req.query.platform,
+        since: new Date(Date.now() - days * 86_400_000).toISOString(),
+      });
+      const KEYS = ['views', 'likes', 'comments', 'shares', 'saves'];
+      const zero = () => Object.fromEntries(KEYS.map((k) => [k, 0]));
+      const totals = { ...zero(), posts: 0 };
+      const byPlatform = {};
+      const posts = new Map();
+      for (const r of rows) {
+        const metrics = r.fetched_at ? Object.fromEntries([...KEYS, 'reach'].map((k) => [k, r[k]])) : null;
+        if (!posts.has(r.post_id)) {
+          posts.set(r.post_id, { request_id: r.post_id, user: r.user, title: r.title, type: r.type, created_at: r.created_at, platforms: {} });
+          totals.posts++;
+        }
+        posts.get(r.post_id).platforms[r.platform] = { url: r.url, metrics, updated_at: r.fetched_at };
+        const bp = (byPlatform[r.platform] ??= { ...zero(), posts: 0 });
+        bp.posts++;
+        for (const k of KEYS) {
+          bp[k] += r[k] ?? 0;
+          totals[k] += r[k] ?? 0;
+        }
+      }
+      return { success: true, days, totals, by_platform: byPlatform, posts: [...posts.values()] };
+    });
+
+    // ---------- comments ----------
+    const requirePlatform = (v) => {
+      if (!v) throw new HttpError(400, '"platform" is required');
+      return String(v);
+    };
+
+    api.get('/api/uploadposts/comments/:request_id', async (req) => {
+      const post = ownPost(req, req.params.request_id);
+      const platform = requirePlatform(req.query.platform);
+      const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
+      const out = await engagement.listComments(post, platform, { cursor: req.query.cursor, limit });
+      return { success: true, request_id: post.id, platform, ...out };
+    });
+
+    api.post('/api/uploadposts/comments/:request_id/reply', async (req) => {
+      const post = ownPost(req, req.params.request_id);
+      const { comment_id: commentId, text } = req.body ?? {};
+      const platform = requirePlatform(req.body?.platform);
+      if (!commentId) throw new HttpError(400, '"comment_id" is required');
+      if (!text || !String(text).trim()) throw new HttpError(400, '"text" is required');
+      if ([...String(text)].length > 2200) throw new HttpError(400, '"text" is too long (max 2200 characters)');
+      const out = await engagement.reply(post, platform, String(commentId), String(text));
+      return { success: true, platform, comment_id: commentId, reply_id: out.id };
     });
 
     api.post('/api/uploadposts/retry/:request_id', async (req, reply) => {

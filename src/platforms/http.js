@@ -46,3 +46,6 @@ export async function poll(check, { intervalMs, timeoutMs, sleep = defaultSleep 
     await sleep(intervalMs);
   }
 }
+
+/** Number or null, for metrics that a platform may omit. */
+export const num = (v) => (v === undefined || v === null || v === '' || Number.isNaN(Number(v)) ? null : Number(v));

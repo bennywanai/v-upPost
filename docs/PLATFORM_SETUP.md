@@ -23,13 +23,13 @@ openssl rand -hex 32
 | --- | --- |
 | 环境变量 | `GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET` |
 | 回调地址 | `${PUBLIC_URL}/oauth/youtube/callback` |
-| 权限范围 | `youtube.upload`、`youtube.readonly` |
+| 权限范围 | `youtube.upload`、`youtube.readonly`、`youtube.force-ssl`（读取和回复评论） |
 
 1. 在 Google Cloud Console 新建项目，启用 **YouTube Data API v3**。
-2. 配置 OAuth consent screen，加入上面两个权限范围。
+2. 配置 OAuth consent screen，加入上面三个权限范围。
 3. 创建 OAuth Client ID，类型选 *Web application*，填入回调地址。
 4. **审核**：上传权限属于敏感权限。应用未验证时只有测试用户能授权，而且通过 API 上传的视频会被强制设为私有，要通过 Google 的 API 审计后才能公开发布。
-5. **配额**：默认每天 10,000 单位，一次上传约消耗 1,600 单位，也就是每天约 6 个视频。需要更多要向 Google 申请提额。
+5. **配额**：默认每天 10,000 单位。一次上传约消耗 1,600 单位，也就是每天约 6 个视频；查询数据或读取一页评论消耗 1 单位，回复一条评论消耗 50 单位。需要更多要向 Google 申请提额。
 
 可选参数（以 `youtube_` 为前缀）：`privacy_status`（public/unlisted/private）、`tags`（逗号分隔）、`category_id`、`made_for_kids`、`publish_at`。
 
@@ -39,7 +39,7 @@ openssl rand -hex 32
 | --- | --- |
 | 环境变量 | `TIKTOK_CLIENT_KEY`、`TIKTOK_CLIENT_SECRET` |
 | 回调地址 | `${PUBLIC_URL}/oauth/tiktok/callback` |
-| 权限范围 | `user.info.basic`、`user.info.profile`、`video.publish` |
+| 权限范围 | `user.info.basic`、`user.info.profile`、`video.publish`、`video.list`（数据统计） |
 
 1. 在 TikTok for Developers 创建应用，添加 **Login Kit** 和 **Content Posting API**，并开启 *Direct Post*。
 2. 在 Login Kit 里填写回调地址。
@@ -49,6 +49,8 @@ openssl rand -hex 32
 
 可选参数（以 `tiktok_` 为前缀）：`privacy_level`、`disable_comment`、`disable_duet`、`disable_stitch`、`video_cover_timestamp_ms`、`auto_add_music`（图片帖）。
 
+**评论**：TikTok 的公开 API（Login Kit 和 Content Posting）不提供读取或回复评论的接口，只有 TikTok for Business 的 Business API 有，需要单独申请，目前没有接入。**数据统计**需要 `video.list` 权限，而且只能查到有公开视频 ID 的帖子；以 SELF_ONLY 发布的帖子查不到数据。
+
 视频按 TikTok 的分片规则上传：64 MB 以内一次传完，更大的文件按 10 MB 分片。上传后会轮询发布状态，最多等 5 分钟。超时时结果仍记为 success，`post_id` 返回 TikTok 的 `publish_id`，`url` 为空。
 
 ## Facebook 主页
@@ -57,7 +59,7 @@ openssl rand -hex 32
 | --- | --- |
 | 环境变量 | `FACEBOOK_APP_ID`、`FACEBOOK_APP_SECRET`，可选 `META_GRAPH_VERSION`（默认 `v23.0`） |
 | 回调地址 | `${PUBLIC_URL}/oauth/facebook/callback` |
-| 权限范围 | `pages_show_list`、`pages_read_engagement`、`pages_manage_posts` |
+| 权限范围 | `pages_show_list`、`pages_read_engagement`、`pages_manage_posts`，以及 `pages_manage_engagement`（回复评论）、`pages_read_user_content`（读取用户评论）、`read_insights`（视频播放量） |
 
 1. 在 Meta for Developers 创建一个 *Business* 类型的应用，添加 **Facebook Login for Business**。
 2. 在 Valid OAuth Redirect URIs 里填写回调地址。
@@ -70,7 +72,7 @@ openssl rand -hex 32
 | --- | --- |
 | 环境变量 | `INSTAGRAM_APP_ID`、`INSTAGRAM_APP_SECRET`（在 Meta 应用的 Instagram 产品页里，和 Facebook App ID 不是同一个） |
 | 回调地址 | `${PUBLIC_URL}/oauth/instagram/callback` |
-| 权限范围 | `instagram_business_basic`、`instagram_business_content_publish` |
+| 权限范围 | `instagram_business_basic`、`instagram_business_content_publish`、`instagram_business_manage_comments`（评论）、`instagram_business_manage_insights`（数据统计） |
 
 1. 在 Meta 应用里添加 **Instagram → API setup with Instagram login**，填写回调地址。
 2. 只支持**专业账号**（商家或创作者账号），不需要绑定 Facebook 主页。
@@ -87,13 +89,17 @@ openssl rand -hex 32
 | --- | --- |
 | 环境变量 | `THREADS_APP_ID`、`THREADS_APP_SECRET` |
 | 回调地址 | `${PUBLIC_URL}/oauth/threads/callback` |
-| 权限范围 | `threads_basic`、`threads_content_publish` |
+| 权限范围 | `threads_basic`、`threads_content_publish`、`threads_manage_insights`（数据统计）、`threads_read_replies`、`threads_manage_replies`（评论） |
 
 1. 在 Meta 开发者后台创建应用，用例选 **Access the Threads API**，填写回调地址。
 2. **审核**：通过前只有添加到应用里的测试用户可以用。
 3. token 的处理方式和 Instagram 一样：有效期 60 天，自动续期。
 
 可选参数：`threads_reply_control`（everyone/accounts_you_follow/mentioned_only）。
+
+## 权限变化后要重新连接
+
+数据统计和评论用到的权限是在授权时申请的。**在加入这些权限之前就连接好的账号，需要在连接页点 "Reconnect" 重新授权一次**，否则查询数据或评论时平台会返回权限不足。在后台为应用申请审核时，也要把上面列出的所有权限都加进去。
 
 ## 自测步骤
 
@@ -106,4 +112,5 @@ openssl rand -hex 32
 
 - 通过 URL 提供的媒体会先整个下载到内存，再上传到 YouTube、TikTok 或 Facebook。大文件建议直接上传文件，文件会从磁盘流式读取。
 - Facebook 视频走的是一次性上传接口，大小上限约 1 GB。更大的文件需要改用分片的 resumable 上传，目前还没有实现。
-- 数据分析（播放量、点赞数等）还没有接入。
+- Facebook 的播放量来自视频的 `video_insights`；文字和图片帖没有播放量，只有点赞、评论和分享数。
+- Instagram 刚发布或很旧的帖子，insights 可能拿不到，这时 `views`、`reach` 等为 `null`，点赞和评论数仍然正常返回。
