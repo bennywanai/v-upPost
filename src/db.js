@@ -127,6 +127,7 @@ export function createRepo(db, { box = null } = {}) {
       return this.profileById(Number(r.lastInsertRowid));
     },
     profileById: (id) => one('SELECT * FROM profiles WHERE id = ?', id),
+    profilesByName: (username) => all('SELECT * FROM profiles WHERE username = ? ORDER BY id', username),
     profileByName: (accountId, username) =>
       one('SELECT * FROM profiles WHERE account_id = ? AND username = ?', accountId, username),
     listProfiles: (accountId) =>

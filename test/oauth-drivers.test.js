@@ -263,3 +263,18 @@ test('facebook: exchange lists pages; multi-photo post and video use page tokens
     /not connected/,
   );
 });
+
+test('youtube: client_secret_basic, with the secret supplied or left to a proxy', async () => {
+  for (const secret of ['s3cr:t', null]) {
+    const f = fakeFetch([
+      ['POST', 'https://oauth2.googleapis.com/token', { access_token: 'a', refresh_token: 'r', expires_in: 3600 }],
+      ['GET', 'https://www.googleapis.com/youtube/v3/channels', { items: [{ id: 'UC', snippet: { title: 'T' } }] }],
+    ]);
+    const d = youtubeDriver({ clientId: 'id.apps', clientSecret: secret, clientAuth: 'basic', fetch: f });
+    await d.exchange({ code: 'c', redirectUri: 'r', codeVerifier: 'v' });
+    const { init } = f.calls[0];
+    assert.equal(bodyParams(init).client_secret, undefined);
+    assert.equal(bodyParams(init).client_id, 'id.apps');
+    assert.equal(init.headers.authorization, secret ? `Basic ${Buffer.from('id.apps:s3cr%3At').toString('base64')}` : undefined);
+  }
+});

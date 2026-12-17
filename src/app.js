@@ -6,7 +6,7 @@ import multipart from '@fastify/multipart';
 
 import { PLANS } from './config.js';
 import { openDb, createRepo } from './db.js';
-import { signJwt, verifyJwt } from './jwt.js';
+import { signJwt } from './jwt.js';
 import { createStorage } from './storage.js';
 import { createDrivers } from './platforms/index.js';
 import { PLATFORMS, PLATFORM_NAMES, validatePost } from './platforms/rules.js';
@@ -14,15 +14,9 @@ import { createPublisher, serializePost } from './publisher.js';
 import { createWorker } from './worker.js';
 import { renderConnectPage } from './connectPage.js';
 import { createSecretBox } from './secretBox.js';
-import { pkcePair } from './platforms/http.js';
+import { HttpError } from './errors.js';
+import { createOauthFlow } from './oauthFlow.js';
 
-class HttpError extends Error {
-  constructor(statusCode, message, details) {
-    super(message);
-    this.statusCode = statusCode;
-    this.details = details;
-  }
-}
 
 const USERNAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const MEDIA_NAME_RE = /^[0-9a-f-]{36}(\.[a-z0-9]{1,7})?$/;
@@ -83,6 +77,8 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
   );
   app.decorate('repo', repo);
   app.decorate('worker', worker);
+  app.decorate('config', config);
+  app.decorate('drivers', drivers);
   app.addHook('onClose', async () => {
     await worker.stop();
     db.close();
@@ -399,13 +395,9 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
   });
 
   // ---------- hosted connect page ----------
-  function connectContext(token) {
-    const claims = verifyJwt(token, config.jwtSecret);
-    if (!claims) throw new HttpError(401, 'this link is invalid or has expired');
-    const profile = repo.profileById(claims.pid);
-    if (!profile) throw new HttpError(404, 'profile no longer exists');
-    return { claims, profile, platforms: claims.pl ?? PLATFORM_NAMES };
-  }
+  const oauth = createOauthFlow({ repo, drivers, config });
+  app.decorate('oauth', oauth);
+  const connectContext = oauth.context;
   function showConnect(reply, token, extra = {}) {
     const { claims, profile, platforms } = connectContext(token);
     const connected = new Map(repo.socialAccounts(profile.id).map((s) => [s.platform, s]));
@@ -447,23 +439,14 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
     }
   });
   // ---------- OAuth ----------
-  const redirectUriFor = (platform) => `${config.publicUrl}/oauth/${platform}/callback`;
   const secureCookie = config.publicUrl.startsWith('https://') ? '; Secure' : '';
 
   app.get('/oauth/:platform/start', async (req, reply) => {
-    const { platform } = req.params;
-    const token = req.query.token;
     try {
-      const ctx = connectContext(token);
-      if (!ctx.platforms.includes(platform)) throw new HttpError(400, 'platform not allowed by this link');
-      const driver = drivers.available(platform).find((d) => d.oauth);
-      if (!driver) throw new HttpError(400, `${platform} OAuth is not configured on this server`);
-      const state = crypto.randomBytes(24).toString('base64url');
-      const pkce = driver.usesPkce ? pkcePair() : null;
-      repo.saveOauthState({ state, platform, connectToken: token, codeVerifier: pkce?.verifier });
+      const { state, url } = oauth.start({ platform: req.params.platform, connectToken: req.query.token });
       return reply
         .header('set-cookie', `vup_oauth=${state}; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=600${secureCookie}`)
-        .redirect(driver.authorizeUrl({ redirectUri: redirectUriFor(platform), state, codeChallenge: pkce?.challenge }), 302);
+        .redirect(url, 302);
     } catch (err) {
       return htmlError(reply, err);
     }
@@ -471,32 +454,25 @@ export function buildApp(config, { fetch: fetchImpl = fetch, driverOverrides, lo
 
   app.get('/oauth/:platform/callback', async (req, reply) => {
     const { platform } = req.params;
-    const { state, code } = req.query;
+    const { state } = req.query;
+    // The cookie ties the callback to the browser that started the sign-in (login CSRF).
     const cookie = /(?:^|;\s*)vup_oauth=([^;]+)/.exec(req.headers.cookie ?? '')?.[1];
-    const row = state ? repo.takeOauthState(String(state)) : null;
-    if (!row || row.platform !== platform || cookie !== state) {
+    const row = oauth.takeState(platform, state);
+    if (!row || cookie !== state) {
       return htmlError(reply, new HttpError(400, 'this sign-in attempt expired or did not start in this browser; please start again'));
     }
     reply.header('set-cookie', `vup_oauth=; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=0${secureCookie}`);
-    let ctx;
     try {
-      ctx = connectContext(row.connect_token);
+      connectContext(row.connect_token);
     } catch (err) {
       return htmlError(reply, err);
     }
     try {
-      if (req.query.error) {
-        throw new Error(String(req.query.error_description ?? req.query.error_reason ?? req.query.error));
-      }
-      if (!code) throw new Error('no authorization code returned');
-      const driver = drivers.available(platform).find((d) => d.oauth);
-      if (!driver) throw new Error('OAuth is not configured');
-      const { handle, credentials } = await driver.exchange({
-        code: String(code),
-        redirectUri: redirectUriFor(platform),
-        codeVerifier: row.code_verifier,
+      await oauth.complete(row, {
+        code: req.query.code,
+        error: req.query.error,
+        errorDescription: req.query.error_description ?? req.query.error_reason,
       });
-      repo.upsertSocialAccount({ profileId: ctx.profile.id, platform, handle, driver: driver.name, credentials });
       return reply.redirect(`/connect?token=${encodeURIComponent(row.connect_token)}&ok=${encodeURIComponent(platform)}`, 303);
     } catch (err) {
       req.log.warn({ platform, err: err.message }, 'oauth callback failed');

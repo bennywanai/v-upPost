@@ -2,7 +2,7 @@
 
 一个统一的社交媒体发布 API：调用一次就能把视频、图片或文字发到多个平台。接口路径和参数对齐 [Upload-Post](https://www.upload-post.com/)，所以已有的 n8n、Make 或脚本工作流只要换掉 base URL 和 API Key 就能迁过来。
 
-调研笔记见 [docs/RESEARCH.md](docs/RESEARCH.md)，各平台的开发者应用怎么申请、怎么配置见 [docs/PLATFORM_SETUP.md](docs/PLATFORM_SETUP.md)。
+调研笔记见 [docs/RESEARCH.md](docs/RESEARCH.md)，各平台的开发者应用怎么申请、怎么配置见 [docs/PLATFORM_SETUP.md](docs/PLATFORM_SETUP.md)。用真实账号测试的步骤见 [docs/REAL_TESTING.md](docs/REAL_TESTING.md)。
 
 ## 当前状态（MVP）
 
@@ -38,6 +38,15 @@ JWT_SECRET=change-me npm start
 
 `create-account` 会打印一个 API Key，它只显示这一次。
 
+配置写在 `.env` 里（从 `.env.example` 复制一份），所有 npm 命令都会自动读取。
+
+| 命令 | 作用 |
+| --- | --- |
+| `npm run doctor [-- --network]` | 检查配置、各平台要登记的回调地址，以及能否访问各平台 API |
+| `npm run connect -- start <platform> <profile>` / `finish '<url>'` | 在命令行完成 OAuth 连接，适用于浏览器访问不到服务的情况 |
+| `npm run smoke -- --key K --user U --platform p1,p2` | 对正在运行的服务做一次真实发布测试，自动生成测试媒体 |
+| `npm run test-media` | 用 ffmpeg 生成测试视频和图片 |
+
 ### 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -51,6 +60,7 @@ JWT_SECRET=change-me npm start
 | `MAX_UPLOAD_BYTES` | 2 GiB | 单个文件的大小上限 |
 | `ENCRYPTION_KEY` | 无 | 用来加密数据库里的 OAuth token。接入真实账号后务必设置，设置后不要更换 |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | 无 | YouTube |
+| `GOOGLE_CLIENT_AUTH` | `body` | 设为 `basic` 时以 HTTP Basic 方式发送 Secret；Secret 留空时由出站代理或网关添加 |
 | `TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET` | 无 | TikTok |
 | `FACEBOOK_APP_ID` / `FACEBOOK_APP_SECRET` | 无 | Facebook 主页 |
 | `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` | 无 | Instagram（使用 Instagram 登录） |

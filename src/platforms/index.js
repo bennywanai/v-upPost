@@ -16,7 +16,12 @@ export function createDrivers({ publishMode = 'mock', fetch: fetchImpl = fetch, 
     telegram: telegramDriver({ fetch: fetchImpl }),
     bluesky: blueskyDriver({ fetch: fetchImpl }),
   };
-  if (oauth.youtube) live.youtube = youtubeDriver({ clientId: oauth.youtube.id, clientSecret: oauth.youtube.secret, fetch: fetchImpl });
+  if (oauth.youtube) live.youtube = youtubeDriver({
+      clientId: oauth.youtube.id,
+      clientSecret: oauth.youtube.secret,
+      clientAuth: oauth.youtube.clientAuth,
+      fetch: fetchImpl,
+    });
   if (oauth.tiktok) live.tiktok = tiktokDriver({ clientKey: oauth.tiktok.id, clientSecret: oauth.tiktok.secret, fetch: fetchImpl });
   if (oauth.facebook) {
     live.facebook = facebookDriver({ appId: oauth.facebook.id, appSecret: oauth.facebook.secret, graphVersion: metaGraphVersion, fetch: fetchImpl });

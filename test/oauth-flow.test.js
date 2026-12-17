@@ -65,7 +65,7 @@ test('oauth: full YouTube connect flow, encrypted token storage, then publish', 
   assert.equal(profile.social_accounts.youtube.driver, 'youtube');
   const raw = s.app.repo.db.prepare('SELECT credentials FROM social_accounts').get().credentials;
   assert.match(raw, /^enc:v1:/);
-  assert.doesNotMatch(raw, /rt/);
+  assert.ok(!raw.includes('"refresh_token"'), 'no plaintext JSON in the stored value');
 
   const res = await s.api('POST', '/api/upload', { user: 'me', platform: 'youtube', title: 'T', video: 'https://cdn.example/v.mp4' });
   assert.equal(res.statusCode, 200, res.body);

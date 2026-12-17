@@ -26,7 +26,12 @@ export function loadConfig(overrides = {}) {
     // Encrypts OAuth tokens at rest. Strongly recommended once real accounts are connected.
     encryptionKey: env.ENCRYPTION_KEY ?? null,
     oauth: {
-      youtube: pair(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET),
+      // GOOGLE_CLIENT_AUTH=basic sends the client secret as HTTP Basic auth; with
+      // no GOOGLE_CLIENT_SECRET it is left to an outbound proxy/gateway to add.
+      youtube:
+        env.GOOGLE_CLIENT_ID && (env.GOOGLE_CLIENT_SECRET || env.GOOGLE_CLIENT_AUTH === 'basic')
+          ? { id: env.GOOGLE_CLIENT_ID, secret: env.GOOGLE_CLIENT_SECRET ?? null, clientAuth: env.GOOGLE_CLIENT_AUTH ?? 'body' }
+          : null,
       tiktok: pair(env.TIKTOK_CLIENT_KEY, env.TIKTOK_CLIENT_SECRET),
       facebook: pair(env.FACEBOOK_APP_ID, env.FACEBOOK_APP_SECRET),
       instagram: pair(env.INSTAGRAM_APP_ID, env.INSTAGRAM_APP_SECRET),

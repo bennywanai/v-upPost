@@ -14,21 +14,26 @@ const SCOPES = ['https://www.googleapis.com/auth/youtube.upload', 'https://www.g
  * Options (youtube_<name>): privacy_status (public|unlisted|private, default public),
  * tags (comma list), category_id (default 22), made_for_kids, publish_at (ISO, needs privacy private).
  */
-export function youtubeDriver({ clientId, clientSecret, fetch: fetchImpl = fetch }) {
+export function youtubeDriver({ clientId, clientSecret, clientAuth = 'body', fetch: fetchImpl = fetch }) {
+  /** POST to Google's token endpoint with client_secret_post or client_secret_basic. */
+  function tokenRequest(params, label) {
+    const headers = {};
+    const body = { client_id: clientId, ...params };
+    if (clientAuth === 'basic') {
+      if (clientSecret) {
+        const enc = (s) => encodeURIComponent(s);
+        headers.authorization = `Basic ${Buffer.from(`${enc(clientId)}:${enc(clientSecret)}`).toString('base64')}`;
+      }
+    } else {
+      body.client_secret = clientSecret;
+    }
+    return requestJson(fetchImpl, TOKEN_URL, { method: 'POST', headers, body: form(body) }, label);
+  }
+
   async function refresh(credentials, saveCredentials) {
     if (credentials.expires_at - 60_000 > Date.now()) return credentials.access_token;
-    const { data } = await requestJson(
-      fetchImpl,
-      TOKEN_URL,
-      {
-        method: 'POST',
-        body: form({
-          client_id: clientId,
-          client_secret: clientSecret,
-          refresh_token: credentials.refresh_token,
-          grant_type: 'refresh_token',
-        }),
-      },
+    const { data } = await tokenRequest(
+      { refresh_token: credentials.refresh_token, grant_type: 'refresh_token' },
       'google token refresh (reconnect the account if this persists)',
     );
     const next = {
@@ -64,20 +69,8 @@ export function youtubeDriver({ clientId, clientSecret, fetch: fetchImpl = fetch
     },
 
     async exchange({ code, redirectUri, codeVerifier }) {
-      const { data: tok } = await requestJson(
-        fetchImpl,
-        TOKEN_URL,
-        {
-          method: 'POST',
-          body: form({
-            code,
-            client_id: clientId,
-            client_secret: clientSecret,
-            redirect_uri: redirectUri,
-            grant_type: 'authorization_code',
-            code_verifier: codeVerifier,
-          }),
-        },
+      const { data: tok } = await tokenRequest(
+        { code, redirect_uri: redirectUri, grant_type: 'authorization_code', code_verifier: codeVerifier },
         'google token',
       );
       if (!tok.refresh_token) throw new Error('Google returned no refresh token; please connect again');
